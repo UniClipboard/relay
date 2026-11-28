@@ -44,15 +44,18 @@ const DEFAULT_MAX_TRANSFERS = 32;
 const DEFAULT_EVENT_BUFFER = 128;
 const DEFAULT_KEEPALIVE_MS = 25_000;
 const MAX_INLINE_UPLOAD_URLS = 16;
+const NOTIFICATION_RETRY_MS = 1_000;
+const MAX_NOTIFICATION_RETRY_MS = 30_000;
 
 interface SSEEvent {
-  id: string;
+  id?: string;
   event: string;
   transfer_id: string;
   envelope?: Envelope;
   chunk_index?: number;
   available_bitmap?: string;
   expires_at_ms?: number;
+  notification_id?: string;
 }
 
 type TransferRow = {
@@ -86,14 +89,23 @@ type EventRow = {
   event: string;
   payload_json: string;
 };
+type PendingNotification = {
+  notification_id: string;
+  next_attempt_ms: number;
+  retry_delay_ms: number;
+  transfer_id: string;
+  envelope_json: string;
+  available_b64: string;
+  expires_at_ms: number;
+};
 
 interface Subscriber {
   send: (chunk: Uint8Array) => void;
-  close: () => void;
 }
 
 export class MailboxDurableObject extends DurableObject<Env> {
   private readonly subscribers = new Set<Subscriber>();
+  private readonly notificationSubscribers = new Set<Subscriber>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -133,6 +145,16 @@ export class MailboxDurableObject extends DurableObject<Env> {
         event TEXT NOT NULL,
         payload_json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS notifications (
+        notification_id TEXT PRIMARY KEY,
+        transfer_id TEXT NOT NULL UNIQUE REFERENCES transfers_v2 (transfer_id) ON DELETE CASCADE,
+        next_attempt_ms INTEGER,
+        retry_delay_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS pending_notification_deadline
+        ON notifications (next_attempt_ms) WHERE next_attempt_ms IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS transfer_expiry ON transfers_v2 (expires_at_ms);
+      CREATE INDEX IF NOT EXISTS nonce_expiry ON nonces (expires_at_ms);
     `);
 
     const cols = this.ctx.storage.sql
@@ -213,16 +235,25 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const candidates: number[] = [];
     if (tRows.length > 0 && tRows[0].m !== null) candidates.push(tRows[0].m);
     if (nRows.length > 0 && nRows[0].m !== null) candidates.push(nRows[0].m);
+    if (this.notificationSubscribers.size > 0) {
+      const { m } = this.ctx.storage.sql.exec<{ m: number | null }>(
+        `SELECT MIN(n.next_attempt_ms) AS m FROM notifications n
+         JOIN transfers_v2 t ON t.transfer_id = n.transfer_id
+         WHERE n.next_attempt_ms IS NOT NULL AND t.chunk_sizes_json <> '{}'`
+      ).one();
+      if (m !== null) candidates.push(m);
+    }
 
     if (candidates.length === 0) {
       await this.ctx.storage.deleteAlarm();
       return;
     }
     const earliest = Math.min(...candidates);
-    await this.ctx.storage.setAlarm(Math.max(earliest, Date.now() + 1000));
+    await this.ctx.storage.setAlarm(Math.max(earliest, Date.now()));
   }
 
   private async sweepExpired(mailboxId: string | null, nowMs: number): Promise<void> {
+    this.ctx.storage.sql.exec("DELETE FROM nonces WHERE expires_at_ms <= ?", nowMs);
     const expiredTransfers = this.ctx.storage.sql
       .exec<TransferRow>(
         "SELECT * FROM transfers_v2 WHERE expires_at_ms <= ?",
@@ -249,8 +280,6 @@ export class MailboxDurableObject extends DurableObject<Env> {
         );
       }
     }
-
-    this.ctx.storage.sql.exec("DELETE FROM nonces WHERE expires_at_ms <= ?", nowMs);
   }
 
   private getTransfer(transferId: string): TransferRow | undefined {
@@ -315,8 +344,28 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     const nowMs = Date.now();
-    await this.sweepExpired(this.getMailboxId(), nowMs);
-    await this.scheduleNextAlarm();
+    if (this.notificationSubscribers.size > 0) {
+      for (const pending of this.pendingNotifications(nowMs, nowMs)) {
+        const delay = Math.min(pending.retry_delay_ms * 2, MAX_NOTIFICATION_RETRY_MS);
+        this.ctx.storage.sql.exec(
+          "UPDATE notifications SET next_attempt_ms = ?, retry_delay_ms = ? WHERE notification_id = ?",
+          nowMs + delay,
+          delay,
+          pending.notification_id
+        );
+        const frame = sseFrame(this.notificationEvent(pending));
+        for (const sub of this.notificationSubscribers) sub.send(frame);
+        console.info({
+          relay_step: "notification_retry",
+          interval_ms: nowMs - pending.next_attempt_ms + pending.retry_delay_ms,
+        });
+      }
+    }
+    // Update deadlines while object cleanup is in flight.
+    await Promise.all([
+      this.sweepExpired(this.getMailboxId(), nowMs),
+      this.scheduleNextAlarm(),
+    ]);
   }
 
   private resolveOrigin(request: Request): string {
@@ -389,7 +438,30 @@ export class MailboxDurableObject extends DurableObject<Env> {
     return rows.length > 0 ? rows[0] : null;
   }
 
-  private publishEvent(evt: Omit<SSEEvent, "id">, downloadGrant?: DownloadGrant): void {
+  private pendingNotifications(nowMs: number, dueByMs = Number.MAX_SAFE_INTEGER): PendingNotification[] {
+    return this.ctx.storage.sql.exec<PendingNotification>(
+      `SELECT n.notification_id, n.next_attempt_ms, n.retry_delay_ms, t.transfer_id,
+              t.envelope_json, t.available_b64, t.expires_at_ms
+       FROM notifications n JOIN transfers_v2 t ON t.transfer_id = n.transfer_id
+       WHERE n.next_attempt_ms <= ? AND t.expires_at_ms > ? AND t.chunk_sizes_json <> '{}'
+       ORDER BY n.next_attempt_ms`,
+      dueByMs,
+      nowMs
+    ).toArray();
+  }
+
+  private notificationEvent(pending: PendingNotification): SSEEvent {
+    return {
+      event: "chunk_ready",
+      transfer_id: pending.transfer_id,
+      notification_id: pending.notification_id,
+      envelope: JSON.parse(pending.envelope_json) as Envelope,
+      available_bitmap: pending.available_b64,
+      expires_at_ms: pending.expires_at_ms,
+    };
+  }
+
+  private recordEvent(evt: Omit<SSEEvent, "id">): SSEEvent {
     const inserted = this.ctx.storage.sql
       .exec<{ id: number }>(
         "INSERT INTO events (event, payload_json) VALUES (?, ?) RETURNING id",
@@ -398,26 +470,25 @@ export class MailboxDurableObject extends DurableObject<Env> {
       )
       .one();
 
-    const fullEvent: SSEEvent = {
-      id: String(inserted.id),
-      ...evt,
-    };
-
     this.ctx.storage.sql.exec("DELETE FROM events WHERE id <= ?", inserted.id - DEFAULT_EVENT_BUFFER);
+    return { id: String(inserted.id), ...evt };
+  }
 
+  private broadcastEvent(
+    evt: SSEEvent, downloadGrant?: DownloadGrant, notification?: Pick<SSEEvent, "notification_id" | "envelope">
+  ): void {
     if (this.subscribers.size === 0) return;
 
     // Only streams that passed owner authentication receive the live frame.
     const liveEvent = downloadGrant && downloadGrant.expires_at_ms > Date.now()
-      ? { ...fullEvent, download_grant: downloadGrant }
-      : fullEvent;
-    const frame = utf8Bytes(`id: ${fullEvent.id}\nevent: ${fullEvent.event}\ndata: ${JSON.stringify(liveEvent)}\n\n`);
+      ? { ...evt, download_grant: downloadGrant }
+      : evt;
+    const frame = sseFrame(liveEvent);
+    const notificationFrame = notification && this.notificationSubscribers.size > 0
+      ? sseFrame({ ...liveEvent, ...notification })
+      : frame;
     for (const sub of this.subscribers) {
-      try {
-        sub.send(frame);
-      } catch {
-        this.subscribers.delete(sub);
-      }
+      sub.send(this.notificationSubscribers.has(sub) ? notificationFrame : frame);
     }
   }
 
@@ -493,6 +564,12 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (parts.length === 2 && parts[1] === "events") {
       if (request.method !== "GET") return jsonErr(405, "method_not_allowed");
       return this.handleEvents(request, mailboxId);
+    }
+
+    if (parts.length === 4 && parts[1] === "notifications" && parts[3] === "ack") {
+      if (request.method !== "POST") return jsonErr(405, "method_not_allowed");
+      if (!/^[0-9a-f]{32}$/.test(parts[2])) return jsonErr(400, "invalid_notification_id");
+      return this.handleAckNotification(request, mailboxId, parts[2]);
     }
 
     if (parts.length === 2 && parts[1] === "transfers") {
@@ -675,13 +752,13 @@ export class MailboxDurableObject extends DurableObject<Env> {
       );
       await this.scheduleNextAlarm();
 
-      this.publishEvent({
+      this.broadcastEvent(this.recordEvent({
         event: "transfer_announced",
         transfer_id: env.transfer_id,
         envelope: env,
         available_bitmap: availableB64,
         expires_at_ms: validated.expiresAtMs,
-      });
+      }));
 
       return Response.json({
         transfer_id: env.transfer_id,
@@ -783,7 +860,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
       : undefined;
 
     const latest = this.getCurrentTransfer(tr);
-    if (!latest) {
+    const committedAtMs = Date.now();
+    if (!latest || latest.expires_at_ms <= committedAtMs) {
       await s3.deleteObject(snapshot.key).catch(() => undefined);
       return jsonErr(410, "gone");
     }
@@ -809,15 +887,38 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const bm = decodeBitmap(latest.available_b64, latest.total_chunks) ?? newBitmap(latest.total_chunks);
     setBit(bm, index);
     const updatedB64 = encodeBitmap(bm);
-    this.saveChunkState(transferId, updatedB64, sizes);
-
-    this.publishEvent({
-      event: "chunk_ready",
-      transfer_id: transferId,
-      chunk_index: index,
-      available_bitmap: updatedB64,
-      expires_at_ms: latest.expires_at_ms,
-    }, downloadGrant);
+    const { evt, notificationId } = this.ctx.storage.transactionSync(() => {
+      this.saveChunkState(transferId, updatedB64, sizes);
+      const notificationId = this.ctx.storage.sql.exec<{ notification_id: string }>(
+        `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(transfer_id) DO UPDATE
+           SET next_attempt_ms = excluded.next_attempt_ms, retry_delay_ms = excluded.retry_delay_ms
+           WHERE ? AND notifications.next_attempt_ms IS NOT NULL
+         RETURNING notification_id`,
+        crypto.randomUUID().replaceAll("-", ""),
+        transferId,
+        committedAtMs + NOTIFICATION_RETRY_MS,
+        NOTIFICATION_RETRY_MS,
+        latest.chunk_sizes_json === "{}" ? 1 : 0
+      ).toArray()[0]?.notification_id;
+      const evt = this.recordEvent({
+        event: "chunk_ready",
+        transfer_id: transferId,
+        chunk_index: index,
+        available_bitmap: updatedB64,
+        expires_at_ms: latest.expires_at_ms,
+      });
+      return { evt, notificationId };
+    });
+    this.broadcastEvent(evt, downloadGrant, notificationId ? {
+      notification_id: notificationId,
+      envelope: JSON.parse(latest.envelope_json) as Envelope,
+    } : undefined);
+    if (notificationId) {
+      console.info({ relay_step: "notification_publish", subscriber_count: this.notificationSubscribers.size });
+    }
+    if (this.notificationSubscribers.size > 0) await this.scheduleNextAlarm();
 
     if (previous && typeof previous !== "number") {
       await s3.deleteObject(previous.key).catch(() => undefined);
@@ -905,6 +1006,24 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }
       await this.scheduleNextAlarm();
     }
+    console.info({ relay_step: "transfer_receipt", outcome: tr ? "recorded" : "settled" });
+    return new Response(null, { status: 204 });
+  }
+
+  private async handleAckNotification(request: Request, mailboxId: string, notificationId: string): Promise<Response> {
+    const body = await readLimited(request.body, 0);
+    if (body === null) return jsonErr(400, "expected_empty_body");
+
+    const authErr = await this.verifyOwner(request, mailboxId, body);
+    if (authErr) return authErr;
+
+    const { rowsWritten } = this.ctx.storage.sql.exec(
+      `UPDATE notifications SET next_attempt_ms = NULL
+       WHERE notification_id = ? AND next_attempt_ms IS NOT NULL`,
+      notificationId
+    );
+    if (rowsWritten > 0) await this.scheduleNextAlarm();
+    console.info({ relay_step: "notification_ack", outcome: rowsWritten > 0 ? "recorded" : "settled" });
     return new Response(null, { status: 204 });
   }
 
@@ -937,9 +1056,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const authErr = await this.verifyOwner(request, mailboxId, new Uint8Array(0));
     if (authErr) return authErr;
 
+    const supportsNotifications = new URL(request.url).searchParams.get("notification_ack") === "1";
     let afterId = 0;
     const rawLastId = (request.headers.get("Last-Event-ID") ?? "").trim();
-    if (/^\d+$/.test(rawLastId)) {
+    if (/^\d+$/.test(rawLastId) && Number.isSafeInteger(Number(rawLastId))) {
       afterId = Number.parseInt(rawLastId, 10);
     }
 
@@ -961,6 +1081,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }
       if (subRef) {
         this.subscribers.delete(subRef);
+        this.notificationSubscribers.delete(subRef);
         subRef = null;
       }
     };
@@ -975,14 +1096,6 @@ export class MailboxDurableObject extends DurableObject<Env> {
               cleanup();
             }
           },
-          close: () => {
-            cleanup();
-            try {
-              controller.close();
-            } catch {
-              // Already closed.
-            }
-          },
         };
         subRef = sub;
         this.subscribers.add(sub);
@@ -991,7 +1104,15 @@ export class MailboxDurableObject extends DurableObject<Env> {
         for (const row of backlogRows) {
           const parsed = JSON.parse(row.payload_json) as Omit<SSEEvent, "id">;
           const ev: SSEEvent = { id: String(row.id), ...parsed };
-          controller.enqueue(utf8Bytes(`id: ${ev.id}\nevent: ${ev.event}\ndata: ${JSON.stringify(ev)}\n\n`));
+          controller.enqueue(sseFrame(ev));
+        }
+        if (supportsNotifications) {
+          this.notificationSubscribers.add(sub);
+          const pending = this.pendingNotifications(Date.now());
+          for (const notification of pending) {
+            controller.enqueue(sseFrame(this.notificationEvent(notification)));
+          }
+          console.info({ relay_step: "notification_reoffer", notification_count: pending.length });
         }
 
         timer = setInterval(() => {
@@ -1003,6 +1124,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
       },
     });
 
+    if (supportsNotifications) await this.scheduleNextAlarm();
+
     return new Response(stream, {
       status: 200,
       headers: {
@@ -1012,6 +1135,11 @@ export class MailboxDurableObject extends DurableObject<Env> {
       },
     });
   }
+}
+
+function sseFrame(event: SSEEvent): Uint8Array {
+  const id = event.id === undefined ? "" : `id: ${event.id}\n`;
+  return utf8Bytes(`${id}event: ${event.event}\ndata: ${JSON.stringify(event)}\n\n`);
 }
 
 function parseChunkIndex(raw: string): number | null {

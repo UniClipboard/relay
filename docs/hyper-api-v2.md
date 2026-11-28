@@ -27,6 +27,7 @@ Unchanged from Hybrid Relay Contract 0035 (`vectors/hybrid-relay-v1.json`):
 | `POST /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}/upload-url` | `Bearer <token>` | Issue or refresh a short-lived SigV4 presigned `PUT` URL for chunk `index`. Returns `{method: "PUT", url, expires_at_ms}`. |
 | `POST /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}/commit` | `Bearer <token>` | Confirm direct upload of chunk `index`. Server verifies existence and byte size via S3 `HeadObject` (rejecting and deleting oversized chunks with `413`), sets bit `index`, emits SSE `chunk_ready`, and returns `204`. |
 | `GET /v1/relay/mailboxes/{mailbox_id}/events` | Owner Auth | SSE stream (`Last-Event-ID` replay + `: keepalive` heartbeats) delivering `transfer_announced` and `chunk_ready`. |
+| `POST /v1/relay/mailboxes/{mailbox_id}/notifications/{notification_id}/ack` | Owner Auth | Acknowledge an availability notification with an empty body (`204`, including duplicate and unknown IDs). Cloudflare Worker only. |
 | `GET /v1/relay/mailboxes/{mailbox_id}/transfers` | Owner Auth | List active non-expired transfers with `envelope` and `available_bitmap`. |
 | `GET /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}` | Owner Auth | Issue a short-lived SigV4 presigned `GET` URL for chunk `index`. Returns `{method: "GET", url, expires_at_ms, size}`. |
 | `POST /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/ack` | Owner Auth | Mark transfer consumed and immediately `DeleteObject` all chunk objects in S3/COS/R2 (`204`). |
@@ -37,6 +38,18 @@ Unchanged from Hybrid Relay Contract 0035 (`vectors/hybrid-relay-v1.json`):
 When the Worker commits index `0` of a single-chunk transfer, its live owner-authenticated `chunk_ready` event may include `download_grant`. The grant uses the chunk download endpoint's response format with `method: "GET"`, a presigned `url`, a positive `expires_at_ms`, and the exact committed ciphertext `size`. Both paths sign the committed snapshot key using the transfer's stored storage profile and the same presign TTL limits.
 
 The Worker serves the event stream with `Cache-Control: no-store`. Stored events and `Last-Event-ID` replay omit the grant. If signing fails, the Worker sends the ordinary `chunk_ready` event and the commit still returns `204`. Clients can ignore the optional field. Use the authenticated chunk download endpoint for multi-chunk transfers, catch-up, and any missing or unusable grant.
+
+## Availability Notifications (Cloudflare Worker)
+
+Opt in with a signed `GET /v1/relay/mailboxes/{mailbox_id}/events?notification_ack=1`. Sign the request path and query together. The first committed availability for each transfer creates a mailbox-scoped `notification_id` (32 lowercase hexadecimal characters) in the same transaction as the chunk state. The Worker immediately sends the live `chunk_ready` event. For opted-in streams, that frame includes the notification ID and the signed transfer envelope in addition to the standard fields and any live download grant. The envelope and bitmap let a receiver admit the transfer when it missed `transfer_announced`.
+
+An opted-in receiver validates the envelope and accepts the receive operation before sending the notification acknowledgment. It sends the acknowledgment again for a previously accepted notification and lets download proceed independently. The notification acknowledgment stops retransmission. Send the existing transfer acknowledgment after successful receive commit to release the transfer and its objects.
+
+With an opted-in stream connected, the Worker targets the first retry one second after publication, then doubles the interval up to 30 seconds. Alarm scheduling can add runtime delay. Transfer receipt, cancellation, or expiration removes the notification. Pending notifications survive Worker resets. On subscription, the Worker reoffers all pending downloadable transfers with a `chunk_ready` frame containing the same `notification_id`, `transfer_id`, `envelope`, current `available_bitmap`, and `expires_at_ms`. Retry and reconnect reoffer frames omit the SSE `id:` line, JSON `id`, `chunk_index`, and `download_grant`.
+
+Use `Last-Event-ID` for ordinary event replay. A later event ID leaves earlier pending notifications eligible for redelivery. Subscribe before reconciling against the owner transfer list to cover replay gaps and transfers committed before this extension. Renew the stream after a bounded age even while heartbeats continue. Older receivers keep the same events and download path. Older servers can serve the stream without notification IDs, so upgraded receivers use the ordinary event and reconciliation paths on those servers.
+
+The Worker reports publication, retry intervals, reconnect reoffer counts, acknowledgment, and transfer receipt through redacted diagnostics. Local fault-injection acceptance uses `npm --prefix deploy/cloudflare test -- -t "notification acknowledgment"`.
 
 ## Client Security Requirements for Direct Object Storage
 
