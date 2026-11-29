@@ -26,6 +26,46 @@ export interface AuthEnv {
   CLOUD_VERIFY_SECRET?: string;
   CLOUD_VERIFY_CACHE_TTL_SEC?: string;
   CLOUD_VERIFY_SERVICE?: Fetcher;
+  CLOUD_PROJECTION_SECRET?: string;
+  CLOUD_SETTLE_URL?: string;
+  CREDENTIAL_DO?: DurableObjectNamespace<import("./quota-do").CredentialDurableObject>;
+  AUTHORITY_DO?: DurableObjectNamespace<import("./quota-do").QuotaAuthorityDurableObject>;
+}
+
+export function isAuthorityManaged(env: AuthEnv): boolean {
+  return Boolean(
+    (env.CLOUD_VERIFY_URL ?? "").trim() &&
+      (env.CLOUD_PROJECTION_SECRET ?? "").trim() &&
+      env.AUTHORITY_DO
+  );
+}
+
+export function resolveCloudSettleUrl(env: Pick<AuthEnv, "CLOUD_SETTLE_URL" | "CLOUD_VERIFY_URL">): string | null {
+  const explicit = (env.CLOUD_SETTLE_URL ?? "").trim();
+  if (explicit) return explicit;
+  const verifyUrl = (env.CLOUD_VERIFY_URL ?? "").trim();
+  if (!verifyUrl) return null;
+  try {
+    return new URL("/api/relay/v2/quota/settle", verifyUrl).toString();
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyProjectionAuth(request: Request, env: AuthEnv): Promise<Response | null> {
+  const secret = (env.CLOUD_PROJECTION_SECRET ?? "").trim();
+  if (!secret) {
+    return Response.json({ error: "not_found" }, { status: 404 });
+  }
+  const auth = (request.headers.get("Authorization") ?? "").trim();
+  if (!auth.startsWith("Bearer ")) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+  const presented = auth.slice("Bearer ".length).trim();
+  if (!presented || !(await verifyAccessKey(presented, secret))) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+  return null;
 }
 
 export interface AccessKeyResult {
@@ -94,6 +134,25 @@ function setCachedCloudDecision(cacheKey: string, result: AccessKeyResult, expir
     }
   }
   cloudVerifyCache.set(cacheKey, { result, expiresAtMs });
+}
+
+export async function verifyLocalAccessKey(
+  presented: string | null,
+  env: AuthEnv,
+  options?: { nowMs?: number }
+): Promise<AccessKeyResult> {
+  if (!presented) {
+    return { allowed: false, status: 401, error: "unauthorized" };
+  }
+  if (env.RELAY_ACCESS_KEY && (await verifyAccessKey(presented, env.RELAY_ACCESS_KEY))) {
+    return { allowed: true, status: 200 };
+  }
+  if (!env.CREDENTIAL_DO) {
+    return { allowed: false, status: 503, error: "auth_unavailable" };
+  }
+  const keyHash = bytesToHex(await sha256(utf8Bytes(presented)));
+  const stub = env.CREDENTIAL_DO.get(env.CREDENTIAL_DO.idFromName(keyHash));
+  return stub.verifyCredential(options?.nowMs ?? Date.now());
 }
 
 export async function verifyCloudAccessKey(
@@ -203,20 +262,27 @@ export async function verifyCloudAccessKey(
   return allowed;
 }
 
-function cloudFetcher(env: AuthEnv): typeof fetch {
+export function cloudFetcher(env: AuthEnv): typeof fetch {
   const service = env.CLOUD_VERIFY_SERVICE;
   return service ? (input, init) => service.fetch(input, init) : fetch;
 }
+
+export type CloudReserveOutcome =
+  | { ok: true; monthStartMs: number | null }
+  | { ok: false; clearIntent: boolean; response: Response };
 
 export async function reserveCloudTransfer(
   env: AuthEnv,
   keyHash: string,
   bytes: number,
-): Promise<Response | null> {
+  reservationId: string = crypto.randomUUID(),
+): Promise<CloudReserveOutcome> {
   const unavailable = () => Response.json({ error: "quota_unavailable" }, { status: 503 });
   const verifyUrl = env.CLOUD_VERIFY_URL?.trim();
   const verifySecret = env.CLOUD_VERIFY_SECRET?.trim();
-  if (!verifyUrl || !verifySecret) return unavailable();
+  if (!verifyUrl || !verifySecret) {
+    return { ok: false, clearIntent: false, response: unavailable() };
+  }
 
   try {
     const send = cloudFetcher(env);
@@ -228,28 +294,72 @@ export async function reserveCloudTransfer(
       },
       body: JSON.stringify({
         key_hash: keyHash,
-        reservation: { id: crypto.randomUUID(), bytes },
+        reservation: { id: reservationId, bytes },
       }),
       signal: AbortSignal.timeout(CLOUD_VERIFY_TIMEOUT_MS),
     }));
-    const result = await response.json() as { reserved?: unknown; error?: unknown };
-    if (response.ok && result?.reserved === true) return null;
+    const result = await response.json().catch(() => ({})) as {
+      reserved?: unknown;
+      month_start_ms?: unknown;
+      error?: unknown;
+    };
+    if (response.ok && result?.reserved === true) {
+      const monthStartMs =
+        typeof result.month_start_ms === "number" &&
+        Number.isSafeInteger(result.month_start_ms) &&
+        result.month_start_ms >= 0
+          ? result.month_start_ms
+          : null;
+      return { ok: true, monthStartMs };
+    }
     if (response.status === 429 && result?.error === "monthly_quota_exceeded") {
       const headers = new Headers();
       const retryAfter = response.headers.get("Retry-After");
       if (retryAfter) headers.set("Retry-After", retryAfter);
-      return Response.json({ error: result.error }, { status: 429, headers });
+      return {
+        ok: false,
+        clearIntent: true,
+        response: Response.json({ error: result.error }, { status: 429, headers }),
+      };
     }
     if (response.status === 401 && result?.error === "invalid_or_revoked") {
-      return Response.json({ error: "unauthorized" }, { status: 401 });
+      // Cloud validates key state before checking existing reservation UUIDs, so preserve intent for same-account retries.
+      return {
+        ok: false,
+        clearIntent: false,
+        response: Response.json({ error: "unauthorized" }, { status: 401 }),
+      };
     }
     if (response.status === 413 && result?.error === "transfer_too_large") {
-      return Response.json({ error: "payload_too_large" }, { status: 413 });
+      return {
+        ok: false,
+        clearIntent: true,
+        response: Response.json({ error: "payload_too_large" }, { status: 413 }),
+      };
+    }
+    if (response.status === 409) {
+      const errCode = typeof result?.error === "string" && result.error.length > 0 ? result.error : "conflict";
+      // Preserve intent so conflicts never wipe the durable reservation_id mapping.
+      return {
+        ok: false,
+        clearIntent: false,
+        response: Response.json({ error: errCode }, { status: 409 }),
+      };
+    }
+    if (response.status === 503 && result?.error === "quota_handoff_in_progress") {
+      const headers = new Headers();
+      const retryAfter = response.headers.get("Retry-After");
+      if (retryAfter) headers.set("Retry-After", retryAfter);
+      return {
+        ok: false,
+        clearIntent: false,
+        response: Response.json({ error: "quota_handoff_in_progress" }, { status: 503, headers }),
+      };
     }
   } catch {
-    return unavailable();
+    return { ok: false, clearIntent: false, response: unavailable() };
   }
-  return unavailable();
+  return { ok: false, clearIntent: false, response: unavailable() };
 }
 
 export function parseAllowedPubKeys(csv: string | undefined): Set<string> | null {

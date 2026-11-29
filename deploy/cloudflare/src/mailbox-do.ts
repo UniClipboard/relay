@@ -4,6 +4,7 @@ import { DurableObject } from "cloudflare:workers";
 import { isPubKeyAllowed, parseAllowedPubKeys, reserveCloudTransfer } from "./auth";
 import {
   base64UrlDecode,
+  bytesToHex,
   decodeBitmap,
   encodeBitmap,
   type Envelope,
@@ -187,6 +188,18 @@ export class MailboxDurableObject extends DurableObject<Env> {
         deadline_ms INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS fallback_cleanup_due ON fallback_cleanup (next_attempt_ms);
+      CREATE TABLE IF NOT EXISTS transfer_reservations (
+        transfer_id TEXT PRIMARY KEY,
+        reservation_id TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        key_hash TEXT NOT NULL DEFAULT '',
+        month_start_ms INTEGER NOT NULL,
+        bytes INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL DEFAULT 0,
+        payload_hash TEXT NOT NULL DEFAULT ''
+      );
     `);
 
     const cols = this.ctx.storage.sql
@@ -197,6 +210,28 @@ export class MailboxDurableObject extends DurableObject<Env> {
         "ALTER TABLE transfers_v2 ADD COLUMN storage_profile TEXT NOT NULL DEFAULT 'global'"
       );
     }
+
+    const resCols = this.ctx.storage.sql
+      .exec<{ name: string }>("PRAGMA table_info(transfer_reservations)")
+      .toArray();
+    if (!resCols.some((c) => c.name === "key_hash")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE transfer_reservations ADD COLUMN key_hash TEXT NOT NULL DEFAULT ''"
+      );
+    }
+    if (!resCols.some((c) => c.name === "expires_at_ms")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE transfer_reservations ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0"
+      );
+    }
+    if (!resCols.some((c) => c.name === "payload_hash")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE transfer_reservations ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''"
+      );
+    }
+    this.ctx.storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS transfer_reservation_expiry ON transfer_reservations (expires_at_ms)"
+    );
   }
 
   private getS3ClientForProfile(profile: StorageProfile): S3Client | null {
@@ -214,7 +249,14 @@ export class MailboxDurableObject extends DurableObject<Env> {
     this.deletingTransfers.add(id);
     this.chunkOperations.delete(id);
     try {
-      this.ctx.storage.sql.exec("DELETE FROM transfers_v2 WHERE transfer_id = ?", id);
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec("DELETE FROM transfers_v2 WHERE transfer_id = ?", id);
+        // Retain the idempotency record until expires_at_ms so delayed create retries after ACK/DELETE cannot re-debit.
+        this.ctx.storage.sql.exec(
+          "UPDATE transfer_reservations SET status = 'released' WHERE transfer_id = ? AND status = 'committed'",
+          id
+        );
+      });
       // Removing the operation map prevents new mutations by in-flight handlers.
       if (operations) await Promise.allSettled(operations.values());
       const s3 = this.getS3ClientForProfile(parseStorageProfile(transfer.storage_profile));
@@ -308,6 +350,12 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const cleanupDue = this.ctx.storage.sql
       .exec<{ m: number | null }>("SELECT MIN(next_attempt_ms) AS m FROM fallback_cleanup").one().m;
     if (cleanupDue !== null) candidates.push(cleanupDue);
+    const reservationExpiry = this.ctx.storage.sql
+      .exec<{ m: number | null }>(
+        "SELECT MIN(expires_at_ms) AS m FROM transfer_reservations WHERE expires_at_ms > 0"
+      )
+      .one().m;
+    if (reservationExpiry !== null) candidates.push(reservationExpiry);
     if (this.notificationSubscribers.size > 0) {
       const { m } = this.ctx.storage.sql.exec<{ m: number | null }>(
         `SELECT MIN(n.next_attempt_ms) AS m FROM notifications n
@@ -325,8 +373,17 @@ export class MailboxDurableObject extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Math.max(earliest, Date.now()));
   }
 
+  private sweepExpiredReservations(nowMs: number): void {
+    this.ctx.storage.sql.exec(
+      "DELETE FROM transfer_reservations WHERE (expires_at_ms > 0 AND expires_at_ms <= ?) OR (expires_at_ms = 0 AND created_at_ms <= ?)",
+      nowMs,
+      nowMs - this.maxTtlMs
+    );
+  }
+
   private sweepExpired(mailboxId: string | null, nowMs: number): Promise<void> {
     this.ctx.storage.sql.exec("DELETE FROM nonces WHERE expires_at_ms <= ?", nowMs);
+    this.sweepExpiredReservations(nowMs);
     const expiredTransfers = this.ctx.storage.sql
       .exec<TransferRow>(
         "SELECT * FROM transfers_v2 WHERE expires_at_ms <= ?",
@@ -803,12 +860,14 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const validated = this.validateEnvelope(env, effectiveMaxBytes, nowMs);
     if (validated instanceof Response) return validated;
 
+    const payloadHash = bytesToHex(await sha256(utf8Bytes(JSON.stringify(env))));
     this.sweepExpired(mailboxId, nowMs);
 
     // Serialize transfer creation while Cloud commits the quota reservation.
     return this.ctx.blockConcurrencyWhile(async () => {
       const signingAtMs = Date.now();
       if (signingAtMs >= validated.expiresAtMs) return jsonErr(400, "expired");
+      this.sweepExpiredReservations(signingAtMs);
       if (this.deletingTransfers.has(env.transfer_id) || this.getTransfer(env.transfer_id)) {
         return jsonErr(409, "already_exists");
       }
@@ -826,30 +885,207 @@ export class MailboxDurableObject extends DurableObject<Env> {
       );
 
       if (Date.now() >= validated.expiresAtMs) return jsonErr(400, "expired");
-      const cloudKeyHash = request.headers.get("X-Internal-Cloud-Key-Hash");
-      if (cloudKeyHash) {
-        const denied = await reserveCloudTransfer(this.env, cloudKeyHash, env.total_ciphertext_bytes);
-        if (denied) return denied;
-        if (Date.now() >= validated.expiresAtMs) return jsonErr(400, "expired");
+      const cloudSubject = request.headers.get("X-Internal-Cloud-Subject")?.trim() || null;
+      const authorityEpochHeader = request.headers.get("X-Internal-Authority-Epoch")?.trim() || null;
+      const cloudKeyHash = request.headers.get("X-Internal-Cloud-Key-Hash")?.trim() || null;
+      const isLocalRelayMode = authorityEpochHeader !== null;
+      const isManagedTransfer = Boolean(cloudSubject || cloudKeyHash);
+      let appliedMonthStart: number | null = null;
+
+      if (isManagedTransfer) {
+        let authorityEpoch = 0;
+        if (isLocalRelayMode) {
+          if (!this.env.ACCOUNT_DO) return jsonErr(503, "quota_unavailable");
+          authorityEpoch = Number.parseInt(authorityEpochHeader, 10);
+          if (!cloudSubject || !Number.isSafeInteger(authorityEpoch) || authorityEpoch < 0) {
+            return Response.json(
+              { error: "quota_handoff_in_progress" },
+              { status: 503, headers: { "Retry-After": "5" } }
+            );
+          }
+        }
+
+        type TransferReservationRow = {
+          reservation_id: string;
+          subject: string;
+          key_hash: string;
+          bytes: number;
+          status: string;
+          payload_hash: string;
+        };
+        const existingRes = this.ctx.storage.sql
+          .exec<TransferReservationRow>(
+            "SELECT reservation_id, subject, key_hash, bytes, status, payload_hash FROM transfer_reservations WHERE transfer_id = ?",
+            env.transfer_id
+          )
+          .toArray()[0];
+
+        let reservationId: string;
+        if (existingRes) {
+          if (existingRes.status !== "reserving") {
+            return jsonErr(409, "already_exists");
+          }
+          const storedIsAlias =
+            existingRes.subject === "" ||
+            existingRes.subject.startsWith("keyhash:") ||
+            existingRes.subject === existingRes.key_hash ||
+            (cloudKeyHash !== null && existingRes.subject === cloudKeyHash);
+          const identityMatches =
+            cloudSubject && !storedIsAlias
+              ? existingRes.subject === cloudSubject
+              : cloudKeyHash
+                ? existingRes.key_hash === cloudKeyHash ||
+                  existingRes.subject === cloudKeyHash ||
+                  existingRes.subject === `keyhash:${cloudKeyHash}`
+                : false;
+          if (
+            !identityMatches ||
+            existingRes.bytes !== env.total_ciphertext_bytes ||
+            (existingRes.payload_hash !== "" && existingRes.payload_hash !== payloadHash)
+          ) {
+            await this.scheduleNextAlarm();
+            return jsonErr(409, "already_exists");
+          }
+          if (cloudSubject && storedIsAlias) {
+            this.ctx.storage.sql.exec(
+              `UPDATE transfer_reservations
+               SET subject = ?, key_hash = CASE WHEN key_hash = '' THEN ? ELSE key_hash END
+               WHERE transfer_id = ? AND status = 'reserving'`,
+              cloudSubject,
+              cloudKeyHash ?? "",
+              env.transfer_id
+            );
+          }
+          reservationId = existingRes.reservation_id;
+        } else {
+          reservationId = crypto.randomUUID();
+          const persistedSubject = cloudSubject ?? (cloudKeyHash ? `keyhash:${cloudKeyHash}` : "");
+          // Unconfirmed intent leaves month_start_ms = 0; only the authoritative debiting ledger sets billing month.
+          this.ctx.storage.sql.exec(
+            `INSERT INTO transfer_reservations (
+              transfer_id, reservation_id, subject, key_hash, month_start_ms, bytes, status, created_at_ms, expires_at_ms, payload_hash
+            ) VALUES (?, ?, ?, ?, 0, ?, 'reserving', ?, ?, ?)`,
+            env.transfer_id,
+            reservationId,
+            persistedSubject,
+            cloudKeyHash ?? "",
+            env.total_ciphertext_bytes,
+            signingAtMs,
+            validated.expiresAtMs,
+            payloadHash
+          );
+        }
+
+        if (isLocalRelayMode && cloudSubject) {
+          let reserveRes;
+          try {
+            const accountStub = this.env.ACCOUNT_DO!.get(this.env.ACCOUNT_DO!.idFromName(cloudSubject));
+            reserveRes = await accountStub.reserveQuota({
+              reservation_id: reservationId,
+              subject: cloudSubject,
+              bytes: env.total_ciphertext_bytes,
+              authority_epoch: authorityEpoch,
+              expires_at_ms: validated.expiresAtMs,
+            });
+          } catch {
+            // Keep 'reserving' record so client retry reuses reservation_id idempotently, and schedule expiry cleanup.
+            await this.scheduleNextAlarm();
+            return jsonErr(503, "quota_unavailable");
+          }
+
+          if (!reserveRes.reserved) {
+            // Only clear intent on definite uncharged rejections (429/413/403); keep 409/401/503/unknown.
+            if (reserveRes.status === 429 || reserveRes.status === 413 || reserveRes.status === 403) {
+              this.ctx.storage.sql.exec(
+                "DELETE FROM transfer_reservations WHERE transfer_id = ? AND status = 'reserving'",
+                env.transfer_id
+              );
+            }
+            await this.scheduleNextAlarm();
+            if (reserveRes.status === 429 || reserveRes.status === 503) {
+              const headers = new Headers();
+              if (reserveRes.retry_after_sec) headers.set("Retry-After", String(reserveRes.retry_after_sec));
+              return Response.json(
+                {
+                  error:
+                    reserveRes.error ??
+                    (reserveRes.status === 503 ? "quota_handoff_in_progress" : "monthly_quota_exceeded"),
+                },
+                { status: reserveRes.status, headers }
+              );
+            }
+            return jsonErr(reserveRes.status || 403, reserveRes.error ?? "forbidden");
+          }
+          appliedMonthStart = reserveRes.month_start_ms ?? 0;
+        } else if (cloudKeyHash) {
+          const cloudRes = await reserveCloudTransfer(
+            this.env,
+            cloudKeyHash,
+            env.total_ciphertext_bytes,
+            reservationId
+          );
+          if (!cloudRes.ok) {
+            if (cloudRes.clearIntent) {
+              this.ctx.storage.sql.exec(
+                "DELETE FROM transfer_reservations WHERE transfer_id = ? AND status = 'reserving'",
+                env.transfer_id
+              );
+            }
+            await this.scheduleNextAlarm();
+            return cloudRes.response;
+          }
+          appliedMonthStart = cloudRes.monthStartMs ?? 0;
+          if (Date.now() >= validated.expiresAtMs) {
+            this.ctx.storage.sql.exec(
+              `UPDATE transfer_reservations
+               SET status = 'committed', month_start_ms = ?
+               WHERE transfer_id = ? AND status = 'reserving'`,
+              appliedMonthStart,
+              env.transfer_id
+            );
+            await this.scheduleNextAlarm();
+            return jsonErr(400, "expired");
+          }
+        }
       }
 
       const availableB64 = encodeBitmap(newBitmap(env.total_chunks));
-      this.ctx.storage.sql.exec(
-        `INSERT INTO transfers_v2 (
-          transfer_id, sender_hash, envelope_json, chunk_sizes_json,
-          available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        env.transfer_id,
-        sender.token_hash,
-        JSON.stringify(env),
-        "{}",
-        availableB64,
-        env.total_chunks,
-        env.chunk_size,
-        env.total_ciphertext_bytes,
-        validated.expiresAtMs,
-        storageProfile
-      );
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO transfers_v2 (
+            transfer_id, sender_hash, envelope_json, chunk_sizes_json,
+            available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          env.transfer_id,
+          sender.token_hash,
+          JSON.stringify(env),
+          "{}",
+          availableB64,
+          env.total_chunks,
+          env.chunk_size,
+          env.total_ciphertext_bytes,
+          validated.expiresAtMs,
+          storageProfile
+        );
+        if (isManagedTransfer && appliedMonthStart !== null) {
+          this.ctx.storage.sql.exec(
+            `UPDATE transfer_reservations
+             SET status = 'committed',
+                 subject = CASE WHEN ? IS NOT NULL THEN ? ELSE subject END,
+                 key_hash = CASE WHEN key_hash = '' AND ? IS NOT NULL THEN ? ELSE key_hash END,
+                 month_start_ms = ?,
+                 expires_at_ms = ?
+             WHERE transfer_id = ?`,
+            cloudSubject,
+            cloudSubject,
+            cloudKeyHash,
+            cloudKeyHash,
+            appliedMonthStart,
+            validated.expiresAtMs,
+            env.transfer_id
+          );
+        }
+      });
       await this.scheduleNextAlarm();
 
       this.broadcastEvent(this.recordEvent({

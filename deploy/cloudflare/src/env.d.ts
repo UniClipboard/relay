@@ -11,6 +11,9 @@ interface Env {
   CLOUD_VERIFY_URL?: string;
   CLOUD_VERIFY_SECRET?: string;
   CLOUD_VERIFY_CACHE_TTL_SEC?: string;
+  CLOUD_PROJECTION_SECRET?: string;
+  CLOUD_SETTLE_URL?: string;
+  QUOTA_SETTLE_DELAY_MS?: string;
 
   S3_ENDPOINT?: string;
   S3_PUBLIC_ENDPOINT?: string;

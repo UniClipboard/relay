@@ -110,6 +110,30 @@ binding uses the same URL path, bearer secret, request body, and response
 handling. Deployments without the binding call `CLOUD_VERIFY_URL` over HTTP
 as before. A failed call over the binding follows the existing error path.
 
+#### Local Credential Projection & Authority Handoff
+
+To decouple the transfer request chain from synchronous `uc-cloud` calls with
+single-owner quota authority handoff:
+
+- `CLOUD_PROJECTION_SECRET` *(secret)*: Bearer secret required by
+  `POST /_internal/projection` and `/_internal/authority/*` (`GET`, `prepare`,
+  `drain`, `activate`) to manage `QuotaAuthorityDurableObject` (`AUTHORITY_DO`),
+  `CredentialDurableObject` (`CREDENTIAL_DO`), and `AccountDurableObject`
+  (`ACCOUNT_DO`).
+- `AUTHORITY_DO` defaults to `mode = "cloud", auth_source = "cloud", authority_epoch = 0`
+  (preserving legacy `uc-cloud` verification and reservation until Cloud
+  executes an explicit authority handoff to `mode = "relay"`).
+- During `mode = "paused"` (admin cutover or rollback), new official transfer
+  creations return `503 quota_handoff_in_progress` with `Retry-After: 5`, while
+  in-flight uploads, commits, downloads, SSE, and acknowledgments continue.
+- During `mode = "relay"`, all foreground requests authenticate and reserve
+  locally with zero calls to `uc-cloud`. Pending reservations settle
+  asynchronously in the background via `POST /api/relay/v2/quota/settle` (or
+  `CLOUD_SETTLE_URL` when set), using `CLOUD_VERIFY_SERVICE` and
+  `CLOUD_VERIFY_SECRET`.
+- `QUOTA_SETTLE_DELAY_MS` *(optional, default `1000`)*: Initial delay in
+  milliseconds before `ACCOUNT_DO` runs its background settlement alarm.
+
 ### Geo-Routed Dual S3 Storage (`global` R2 + `cn` COS)
 
 Requests from China (`request.cf.country === "CN"`) automatically route newly created transfers to the `"cn"` S3 profile when configured; all other requests route to `"global"`. Each transfer persists its `storage_profile` in Durable Object SQLite so chunk commits, cross-region downloads, ACK cleanup, and expired alarm sweeps always operate against the exact bucket where the transfer was created.
