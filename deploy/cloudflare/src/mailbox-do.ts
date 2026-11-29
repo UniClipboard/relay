@@ -4,8 +4,10 @@ import { DurableObject } from "cloudflare:workers";
 import { isPubKeyAllowed, parseAllowedPubKeys, reserveCloudTransfer } from "./auth";
 import {
   base64UrlDecode,
+  base64UrlEncode,
   bytesToHex,
   decodeBitmap,
+  decodeSingleFrame,
   encodeBitmap,
   type Envelope,
   GCM_TAG_SIZE,
@@ -56,6 +58,11 @@ const FALLBACK_CLEANUP_RETRY_MS = 60_000;
 const FALLBACK_CLEANUP_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const NOTIFICATION_RETRY_MS = 1_000;
 const MAX_NOTIFICATION_RETRY_MS = 30_000;
+const MAX_INLINE_CIPHERTEXT_BYTES = 64 * 1024;
+const MAX_MAILBOX_INLINE_BYTES = 1024 * 1024;
+const INLINE_CONTENT_TYPE = "application/vnd.unic.relay-inline-v1";
+const INLINE_CAP_HEADER = "X-Unic-Relay-Inline-Max-Bytes";
+const INLINE_SUB_HEADER = "X-Unic-Relay-Subscription-ID";
 // An empty base64url availability bitmap contains only A characters.
 const HAS_AVAILABLE_CHUNKS = "t.available_b64 GLOB '*[^A]*'";
 
@@ -68,6 +75,7 @@ interface SSEEvent {
   available_bitmap?: string;
   expires_at_ms?: number;
   notification_id?: string;
+  inline_chunk_b64?: string;
 }
 
 type TransferRow = {
@@ -85,9 +93,28 @@ type TransferRow = {
 
 type CommittedChunk = { size: number; key: string; etag: string; fallback?: true };
 type FallbackChunk = { size: number; key: string; fallback: true };
-type ChunkSizes = Record<string, number | CommittedChunk | FallbackChunk>;
+type InlineChunkMeta = { size: number; inline: true };
+type ChunkSizes = Record<string, number | CommittedChunk | FallbackChunk | InlineChunkMeta>;
 type FallbackCleanupRow = { object_key: string; storage_profile: string; deadline_ms: number };
 type DownloadGrant = PresignedURL & { size: number };
+
+function isInlineChunkMeta(chunk: ChunkSizes[string] | undefined): chunk is InlineChunkMeta {
+  return Boolean(chunk && typeof chunk !== "number" && "inline" in chunk && chunk.inline === true);
+}
+
+function isPureInlineTransfer(tr: TransferRow): boolean {
+  if (tr.total_chunks !== 1) return false;
+  const sizes = readChunkSizes(tr);
+  if (!isInlineChunkMeta(sizes["0"])) return false;
+  return !Object.values(sizes).some((chunk) => typeof chunk !== "number" && "key" in chunk);
+}
+
+function acceptsOctetStream(rawAccept: string | null): boolean {
+  if (!rawAccept) return false;
+  return rawAccept
+    .split(",")
+    .some((part) => part.split(";")[0]?.trim().toLowerCase() === "application/octet-stream");
+}
 
 function readChunkSizes(tr: TransferRow): ChunkSizes {
   return JSON.parse(tr.chunk_sizes_json) as ChunkSizes;
@@ -122,10 +149,13 @@ type PendingNotification = {
 
 interface Subscriber {
   send: (chunk: Uint8Array) => void;
+  isAlive: () => boolean;
+  inline: boolean;
 }
 
 export class MailboxDurableObject extends DurableObject<Env> {
   private readonly subscribers = new Set<Subscriber>();
+  private readonly subscriptions = new Map<string, () => void>();
   // Serialize fallback and commit per chunk. Track storage mutations for cleanup.
   private readonly chunkOperations = new Map<string, Map<number, Promise<void> | null>>();
   private readonly deletingTransfers = new Set<string>();
@@ -200,6 +230,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
         expires_at_ms INTEGER NOT NULL DEFAULT 0,
         payload_hash TEXT NOT NULL DEFAULT ''
       );
+      CREATE TABLE IF NOT EXISTS inline_chunks (
+        transfer_id TEXT PRIMARY KEY REFERENCES transfers_v2 (transfer_id) ON DELETE CASCADE,
+        ciphertext BLOB NOT NULL
+      );
     `);
 
     const cols = this.ctx.storage.sql
@@ -249,7 +283,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
     this.deletingTransfers.add(id);
     this.chunkOperations.delete(id);
     try {
+      const pureInline = isPureInlineTransfer(transfer);
       this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec("DELETE FROM inline_chunks WHERE transfer_id = ?", id);
         this.ctx.storage.sql.exec("DELETE FROM transfers_v2 WHERE transfer_id = ?", id);
         // Retain the idempotency record until expires_at_ms so delayed create retries after ACK/DELETE cannot re-debit.
         this.ctx.storage.sql.exec(
@@ -259,8 +295,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
       });
       // Removing the operation map prevents new mutations by in-flight handlers.
       if (operations) await Promise.allSettled(operations.values());
-      const s3 = this.getS3ClientForProfile(parseStorageProfile(transfer.storage_profile));
-      if (mailboxId && s3) await this.deleteTransferObjects(s3, mailboxId, transfer);
+      if (!pureInline) {
+        const s3 = this.getS3ClientForProfile(parseStorageProfile(transfer.storage_profile));
+        if (mailboxId && s3) await this.deleteTransferObjects(s3, mailboxId, transfer);
+      }
     } finally {
       this.deletingTransfers.delete(id);
     }
@@ -315,6 +353,16 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
   private get keepaliveMs(): number {
     return this.cfgInt(this.env.HYPER_KEEPALIVE_MS, DEFAULT_KEEPALIVE_MS);
+  }
+
+  private canDeliverInlineNow(): boolean {
+    if (this.subscribers.size === 0) return false;
+    let hasLegacy = false;
+    for (const sub of Array.from(this.subscribers)) {
+      if (!sub.isAlive()) continue;
+      if (!sub.inline) hasLegacy = true;
+    }
+    return this.subscribers.size > 0 && !hasLegacy;
   }
 
   private get presignTtlSec(): number {
@@ -455,7 +503,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
   }
 
   private async deleteTransferObjects(s3: S3Client, mailboxId: string, tr: TransferRow): Promise<void> {
-    const keys = Object.values(readChunkSizes(tr)).flatMap((chunk) => typeof chunk === "number" ? [] : [chunk.key]);
+    const keys = Object.values(readChunkSizes(tr)).flatMap((chunk) =>
+      typeof chunk !== "number" && "key" in chunk ? [chunk.key] : []
+    );
     await s3.deleteTransfer(mailboxId, tr.transfer_id, tr.total_chunks, keys);
   }
 
@@ -484,7 +534,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const rejected = sizes[index];
     delete sizes[index];
     this.saveChunkState(tr.transfer_id, encodeBitmap(bm), sizes);
-    if (rejected && typeof rejected !== "number") {
+    if (rejected && typeof rejected !== "number" && "key" in rejected) {
       await s3.deleteObject(rejected.key).catch(() => undefined);
     }
   }
@@ -575,12 +625,26 @@ export class MailboxDurableObject extends DurableObject<Env> {
     return token;
   }
 
-  private async authorizeSender(token: string): Promise<SenderRow | null> {
-    const th = await tokenHashHex(token);
+  private readSender(tokenHash: string): SenderRow | null {
     const rows = this.ctx.storage.sql
-      .exec<SenderRow>("SELECT token_hash, max_bytes FROM senders WHERE token_hash = ?", th)
+      .exec<SenderRow>("SELECT token_hash, max_bytes FROM senders WHERE token_hash = ?", tokenHash)
       .toArray();
     return rows.length > 0 ? rows[0] : null;
+  }
+
+  private effectiveSenderMaxBytes(sender: SenderRow, rawInternalMax: string | null): number {
+    let maxBytes = Math.min(sender.max_bytes, this.maxTransferBytes);
+    if (rawInternalMax) {
+      const keyMax = Number.parseInt(rawInternalMax, 10);
+      if (Number.isFinite(keyMax) && keyMax > 0 && keyMax < maxBytes) {
+        maxBytes = keyMax;
+      }
+    }
+    return maxBytes;
+  }
+
+  private async authorizeSender(token: string): Promise<SenderRow | null> {
+    return this.readSender(await tokenHashHex(token));
   }
 
   private pendingNotifications(nowMs: number, dueByMs = Number.MAX_SAFE_INTEGER): PendingNotification[] {
@@ -620,7 +684,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
   }
 
   private broadcastEvent(
-    evt: SSEEvent, downloadGrant?: DownloadGrant, notification?: Pick<SSEEvent, "notification_id" | "envelope">
+    evt: SSEEvent,
+    downloadGrant?: DownloadGrant,
+    notification?: Pick<SSEEvent, "notification_id" | "envelope">,
+    inlineChunkB64?: string
   ): void {
     if (this.subscribers.size === 0) return;
 
@@ -628,12 +695,23 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const liveEvent = downloadGrant && downloadGrant.expires_at_ms > Date.now()
       ? { ...evt, download_grant: downloadGrant }
       : evt;
-    const frame = sseFrame(liveEvent);
-    const notificationFrame = notification && this.notificationSubscribers.size > 0
+    const baseFrame = sseFrame(liveEvent);
+    const baseNotificationFrame = notification && this.notificationSubscribers.size > 0
       ? sseFrame({ ...liveEvent, ...notification })
-      : frame;
+      : baseFrame;
+    const inlineFrame = inlineChunkB64
+      ? sseFrame({ ...liveEvent, inline_chunk_b64: inlineChunkB64 })
+      : baseFrame;
+    const inlineNotificationFrame = inlineChunkB64 && notification && this.notificationSubscribers.size > 0
+      ? sseFrame({ ...liveEvent, ...notification, inline_chunk_b64: inlineChunkB64 })
+      : baseNotificationFrame;
     for (const sub of this.subscribers) {
-      sub.send(this.notificationSubscribers.has(sub) ? notificationFrame : frame);
+      const hasNotif = this.notificationSubscribers.has(sub);
+      if (sub.inline && inlineChunkB64) {
+        sub.send(hasNotif ? inlineNotificationFrame : inlineFrame);
+      } else {
+        sub.send(hasNotif ? baseNotificationFrame : baseFrame);
+      }
     }
   }
 
@@ -688,6 +766,17 @@ export class MailboxDurableObject extends DurableObject<Env> {
   }
 
   override async fetch(request: Request): Promise<Response> {
+    const resp = await this.routeRequest(request);
+    const headers = new Headers(resp.headers);
+    headers.set(INLINE_CAP_HEADER, String(MAX_INLINE_CIPHERTEXT_BYTES));
+    return new Response(resp.body, {
+      status: resp.status,
+      statusText: resp.statusText,
+      headers,
+    });
+  }
+
+  private async routeRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const prefix = "/v1/relay/mailboxes/";
     if (!url.pathname.startsWith(prefix)) {
@@ -707,8 +796,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
     }
 
     if (parts.length === 2 && parts[1] === "events") {
-      if (request.method !== "GET") return jsonErr(405, "method_not_allowed");
-      return this.handleEvents(request, mailboxId);
+      if (request.method === "GET") return this.handleEvents(request, mailboxId);
+      if (request.method === "DELETE") return this.handleDeleteSubscription(request, mailboxId);
+      return jsonErr(405, "method_not_allowed");
     }
 
     if (parts.length === 4 && parts[1] === "notifications" && parts[3] === "ack") {
@@ -837,28 +927,52 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const s3 = this.getS3ClientForProfile(storageProfile);
     if (!s3) return jsonErr(503, "s3_not_configured");
 
-    const body = await readLimited(request.body, MAX_ENVELOPE_JSON_BYTES);
-    if (body === null) return jsonErr(413, "envelope_too_large");
+    const rawContentType = (request.headers.get("Content-Type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    const isInlineReq = rawContentType === INLINE_CONTENT_TYPE;
 
     let env: Envelope;
-    try {
-      env = JSON.parse(new TextDecoder().decode(body)) as Envelope;
-    } catch {
-      return jsonErr(400, "invalid_json");
-    }
+    let inlineCt: Uint8Array | null = null;
+    if (isInlineReq) {
+      const frameBody = await readLimited(request.body, MAX_ENVELOPE_JSON_BYTES + MAX_INLINE_CIPHERTEXT_BYTES + 4);
+      if (frameBody === null) return jsonErr(413, "payload_too_large");
+      const decoded = decodeSingleFrame(frameBody);
+      if (!decoded) return jsonErr(400, "invalid_inline_frame");
+      env = decoded.envelope;
+      inlineCt = decoded.ciphertext;
+    } else {
+      const body = await readLimited(request.body, MAX_ENVELOPE_JSON_BYTES);
+      if (body === null) return jsonErr(413, "envelope_too_large");
 
-    let effectiveMaxBytes = Math.min(sender.max_bytes, this.maxTransferBytes);
-    const rawInternalMax = request.headers.get("X-Internal-Max-Transfer-Bytes");
-    if (rawInternalMax) {
-      const keyMax = Number.parseInt(rawInternalMax, 10);
-      if (Number.isFinite(keyMax) && keyMax > 0 && keyMax < effectiveMaxBytes) {
-        effectiveMaxBytes = keyMax;
+      try {
+        env = JSON.parse(new TextDecoder().decode(body)) as Envelope;
+      } catch {
+        return jsonErr(400, "invalid_json");
       }
     }
+
+    const rawInternalMax = request.headers.get("X-Internal-Max-Transfer-Bytes");
+    const effectiveMaxBytes = this.effectiveSenderMaxBytes(sender, rawInternalMax);
 
     const nowMs = Date.now();
     const validated = this.validateEnvelope(env, effectiveMaxBytes, nowMs);
     if (validated instanceof Response) return validated;
+
+    if (inlineCt !== null) {
+      if (env.total_chunks !== 1) return jsonErr(400, "invalid_chunk_count");
+      if (inlineCt.byteLength > MAX_INLINE_CIPHERTEXT_BYTES) return jsonErr(413, "payload_too_large");
+      if (
+        inlineCt.byteLength === 0 ||
+        inlineCt.byteLength !== env.total_ciphertext_bytes ||
+        inlineCt.byteLength > env.chunk_size + GCM_TAG_SIZE
+      ) {
+        return jsonErr(400, "size_mismatch");
+      }
+      const expectedHash = base64UrlDecode(env.chunk_hashes[0]);
+      const actualHash = await sha256(inlineCt);
+      if (!expectedHash || !timingSafeEqualBytes(actualHash, expectedHash)) {
+        return jsonErr(400, "chunk_hash_mismatch");
+      }
+    }
 
     const payloadHash = bytesToHex(await sha256(utf8Bytes(JSON.stringify(env))));
     this.sweepExpired(mailboxId, nowMs);
@@ -866,7 +980,16 @@ export class MailboxDurableObject extends DurableObject<Env> {
     // Serialize transfer creation while Cloud commits the quota reservation.
     return this.ctx.blockConcurrencyWhile(async () => {
       const signingAtMs = Date.now();
-      if (signingAtMs >= validated.expiresAtMs) return jsonErr(400, "expired");
+      // Re-read sender authorization & max_bytes inside the creation barrier after reading request.body,
+      // before any quota charge, DB write, presigning, or SSE event.
+      const currentSender = this.readSender(sender.token_hash);
+      if (!currentSender) return jsonErr(403, "forbidden");
+      const barrierValidated = this.validateEnvelope(
+        env,
+        this.effectiveSenderMaxBytes(currentSender, rawInternalMax),
+        signingAtMs
+      );
+      if (barrierValidated instanceof Response) return barrierValidated;
       this.sweepExpiredReservations(signingAtMs);
       if (this.deletingTransfers.has(env.transfer_id) || this.getTransfer(env.transfer_id)) {
         return jsonErr(409, "already_exists");
@@ -875,16 +998,6 @@ export class MailboxDurableObject extends DurableObject<Env> {
       const activeCount = this.ctx.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM transfers_v2").one().c;
       if (activeCount >= this.maxTransfers) return jsonErr(429, "mailbox_full");
 
-      const inlineCount = Math.min(env.total_chunks, MAX_INLINE_UPLOAD_URLS);
-      const presignTtl = this.presignTtlFor(signingAtMs, validated.expiresAtMs, s3.presignTtlSec);
-      const uploadUrls = await Promise.all(
-        Array.from({ length: inlineCount }, async (_, i) => {
-          const signed = await s3.presignPut(s3.objectKey(mailboxId, env.transfer_id, i), presignTtl, signingAtMs);
-          return { index: i, ...signed };
-        })
-      );
-
-      if (Date.now() >= validated.expiresAtMs) return jsonErr(400, "expired");
       const cloudSubject = request.headers.get("X-Internal-Cloud-Subject")?.trim() || null;
       const authorityEpochHeader = request.headers.get("X-Internal-Authority-Epoch")?.trim() || null;
       const cloudKeyHash = request.headers.get("X-Internal-Cloud-Key-Hash")?.trim() || null;
@@ -1035,18 +1148,132 @@ export class MailboxDurableObject extends DurableObject<Env> {
             return cloudRes.response;
           }
           appliedMonthStart = cloudRes.monthStartMs ?? 0;
-          if (Date.now() >= validated.expiresAtMs) {
-            this.ctx.storage.sql.exec(
-              `UPDATE transfer_reservations
-               SET status = 'committed', month_start_ms = ?
-               WHERE transfer_id = ? AND status = 'reserving'`,
-              appliedMonthStart,
-              env.transfer_id
-            );
-            await this.scheduleNextAlarm();
-            return jsonErr(400, "expired");
-          }
         }
+      }
+
+      const commitExpiredReservation = async () => {
+        if (isManagedTransfer && appliedMonthStart !== null) {
+          this.ctx.storage.sql.exec(
+            `UPDATE transfer_reservations
+             SET status = 'committed', month_start_ms = ?
+             WHERE transfer_id = ? AND status = 'reserving'`,
+            appliedMonthStart,
+            env.transfer_id
+          );
+          await this.scheduleNextAlarm();
+        }
+      };
+
+      const markReservationCommittedSql = () => {
+        if (isManagedTransfer && appliedMonthStart !== null) {
+          this.ctx.storage.sql.exec(
+            `UPDATE transfer_reservations
+             SET status = 'committed',
+                 subject = CASE WHEN ? IS NOT NULL THEN ? ELSE subject END,
+                 key_hash = CASE WHEN key_hash = '' AND ? IS NOT NULL THEN ? ELSE key_hash END,
+                 month_start_ms = ?,
+                 expires_at_ms = ?
+             WHERE transfer_id = ?`,
+            cloudSubject,
+            cloudSubject,
+            cloudKeyHash,
+            cloudKeyHash,
+            appliedMonthStart,
+            validated.expiresAtMs,
+            env.transfer_id
+          );
+        }
+      };
+
+      if (Date.now() >= validated.expiresAtMs) {
+        await commitExpiredReservation();
+        return jsonErr(400, "expired");
+      }
+
+      // Decide inline vs presigned only AFTER quota wait finishes, and re-verify at commit instant.
+      if (inlineCt !== null && inlineCt.byteLength <= MAX_INLINE_CIPHERTEXT_BYTES && this.canDeliverInlineNow()) {
+        const inlineBm = newBitmap(1);
+        setBit(inlineBm, 0);
+        const inlineAvailableB64 = encodeBitmap(inlineBm);
+        const inlineResult = this.ctx.storage.transactionSync(() => {
+          if (!this.canDeliverInlineNow()) return null;
+          const usedInline = this.ctx.storage.sql
+            .exec<{ u: number }>("SELECT COALESCE(SUM(LENGTH(ciphertext)), 0) AS u FROM inline_chunks")
+            .one().u;
+          if (usedInline + inlineCt.byteLength > MAX_MAILBOX_INLINE_BYTES) return null;
+
+          const committedAtMs = Date.now();
+          this.ctx.storage.sql.exec(
+            `INSERT INTO transfers_v2 (
+              transfer_id, sender_hash, envelope_json, chunk_sizes_json,
+              available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            env.transfer_id,
+            sender.token_hash,
+            JSON.stringify(env),
+            JSON.stringify({ "0": { size: inlineCt.byteLength, inline: true } satisfies InlineChunkMeta }),
+            inlineAvailableB64,
+            env.total_chunks,
+            env.chunk_size,
+            env.total_ciphertext_bytes,
+            validated.expiresAtMs,
+            storageProfile
+          );
+          this.ctx.storage.sql.exec(
+            "INSERT INTO inline_chunks (transfer_id, ciphertext) VALUES (?, ?)",
+            env.transfer_id,
+            inlineCt
+          );
+          const notificationId = this.ctx.storage.sql.exec<{ notification_id: string }>(
+            `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
+             VALUES (?, ?, ?, ?)
+             RETURNING notification_id`,
+            crypto.randomUUID().replaceAll("-", ""),
+            env.transfer_id,
+            committedAtMs + NOTIFICATION_RETRY_MS,
+            NOTIFICATION_RETRY_MS
+          ).toArray()[0]?.notification_id;
+          markReservationCommittedSql();
+          const evt = this.recordEvent({
+            event: "transfer_announced",
+            transfer_id: env.transfer_id,
+            envelope: env,
+            available_bitmap: inlineAvailableB64,
+            expires_at_ms: validated.expiresAtMs,
+          });
+          return { evt, notificationId };
+        });
+
+        if (inlineResult) {
+          await this.scheduleNextAlarm();
+          this.broadcastEvent(
+            inlineResult.evt,
+            undefined,
+            inlineResult.notificationId ? { notification_id: inlineResult.notificationId, envelope: env } : undefined,
+            base64UrlEncode(inlineCt)
+          );
+          return Response.json({
+            transfer_id: env.transfer_id,
+            expires_at_ms: validated.expiresAtMs,
+            max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
+            upload_mode: "inline",
+          });
+        }
+      }
+
+      const presignAtMs = Date.now();
+      const inlineCount = Math.min(env.total_chunks, MAX_INLINE_UPLOAD_URLS);
+      const presignTtl = this.presignTtlFor(presignAtMs, validated.expiresAtMs, s3.presignTtlSec);
+      const uploadUrls = await Promise.all(
+        Array.from({ length: inlineCount }, async (_, i) => {
+          const signed = await s3.presignPut(s3.objectKey(mailboxId, env.transfer_id, i), presignTtl, presignAtMs);
+          return { index: i, ...signed };
+        })
+      );
+
+      if (Date.now() >= validated.expiresAtMs) {
+        await commitExpiredReservation();
+        return jsonErr(400, "expired");
       }
 
       const availableB64 = encodeBitmap(newBitmap(env.total_chunks));
@@ -1067,24 +1294,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
           validated.expiresAtMs,
           storageProfile
         );
-        if (isManagedTransfer && appliedMonthStart !== null) {
-          this.ctx.storage.sql.exec(
-            `UPDATE transfer_reservations
-             SET status = 'committed',
-                 subject = CASE WHEN ? IS NOT NULL THEN ? ELSE subject END,
-                 key_hash = CASE WHEN key_hash = '' AND ? IS NOT NULL THEN ? ELSE key_hash END,
-                 month_start_ms = ?,
-                 expires_at_ms = ?
-             WHERE transfer_id = ?`,
-            cloudSubject,
-            cloudSubject,
-            cloudKeyHash,
-            cloudKeyHash,
-            appliedMonthStart,
-            validated.expiresAtMs,
-            env.transfer_id
-          );
-        }
+        markReservationCommittedSql();
       });
       await this.scheduleNextAlarm();
 
@@ -1122,6 +1332,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (!tr || tr.expires_at_ms <= Date.now()) return jsonErr(404, "not_found");
     if (tr.sender_hash !== sender.token_hash) return jsonErr(403, "forbidden");
     if (index >= tr.total_chunks) return jsonErr(400, "invalid_chunk_index");
+    if (isInlineChunkMeta(readChunkSizes(tr)[index])) return jsonErr(409, "conflict");
 
     const profile = parseStorageProfile(tr.storage_profile);
     const s3 = hasS3Profile(this.env, profile) ? this.getS3ClientForProfile(profile) : null;
@@ -1161,7 +1372,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         // Keep the size after an ambiguous storage failure so retries cannot exceed it.
         const sizes = readChunkSizes(latest);
         const previous = sizes[index];
-        if (previous && typeof previous !== "number" && previous.fallback) {
+        if (previous && typeof previous !== "number" && "fallback" in previous && previous.fallback) {
           return new Response(null, { status: 204 });
         }
         sizes[index] = body.byteLength;
@@ -1230,6 +1441,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (!tr) return jsonErr(404, "not_found");
     if (tr.sender_hash !== sender.token_hash) return jsonErr(403, "forbidden");
     if (index < 0 || index >= tr.total_chunks) return jsonErr(400, "invalid_chunk_index");
+    if (isInlineChunkMeta(readChunkSizes(tr)[index])) return jsonErr(409, "conflict");
 
     const s3 = this.getS3ClientForProfile(parseStorageProfile(tr.storage_profile));
     if (!s3) return jsonErr(503, "s3_not_configured");
@@ -1260,13 +1472,14 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (!tr) return jsonErr(404, "not_found");
     if (tr.sender_hash !== sender.token_hash) return jsonErr(403, "forbidden");
     if (index < 0 || index >= tr.total_chunks) return jsonErr(400, "invalid_chunk_index");
+    if (isInlineChunkMeta(readChunkSizes(tr)[index])) return jsonErr(409, "conflict");
 
     const s3 = this.getS3ClientForProfile(parseStorageProfile(tr.storage_profile));
     if (!s3) return jsonErr(503, "s3_not_configured");
 
     return this.withChunkOperation(transferId, index, async (operations) => {
       const entry = readChunkSizes(tr)[index];
-      const fallback = entry && typeof entry !== "number" && entry.fallback ? entry : undefined;
+      const fallback = entry && typeof entry !== "number" && "fallback" in entry && entry.fallback ? entry : undefined;
       const key = fallback?.key ?? s3.objectKey(mailboxId, transferId, index);
       let meta;
       try {
@@ -1370,7 +1583,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         }
         if (this.notificationSubscribers.size > 0) await this.scheduleNextAlarm();
 
-        if (previous && typeof previous !== "number" && previous.key !== snapshot.key) {
+        if (previous && typeof previous !== "number" && "key" in previous && previous.key !== snapshot.key) {
           await s3.deleteObject(previous.key).catch(() => undefined);
         }
         return new Response(null, { status: 204 });
@@ -1411,11 +1624,30 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const bm = decodeBitmap(tr.available_b64, tr.total_chunks);
     if (!bm || !hasBit(bm, index)) return jsonErr(404, "not_found");
 
+    let chunk = readChunkSizes(tr)[index];
+    if (chunk === undefined) return jsonErr(404, "not_found");
+    if (isInlineChunkMeta(chunk)) {
+      if (!acceptsOctetStream(request.headers.get("Accept"))) {
+        return jsonErr(406, "not_acceptable");
+      }
+      const row = this.ctx.storage.sql
+        .exec<{ ciphertext: ArrayBuffer }>("SELECT ciphertext FROM inline_chunks WHERE transfer_id = ?", transferId)
+        .toArray()[0];
+      if (!row) return jsonErr(404, "not_found");
+      const bytes = new Uint8Array(row.ciphertext);
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "Cache-Control": "no-store",
+          "Content-Length": String(bytes.byteLength),
+        },
+      });
+    }
+
     const s3 = this.getS3ClientForProfile(parseStorageProfile(tr.storage_profile));
     if (!s3) return jsonErr(503, "s3_not_configured");
 
-    let chunk = readChunkSizes(tr)[index];
-    if (chunk === undefined) return jsonErr(404, "not_found");
     if (typeof chunk === "number") {
       // Older transfers recorded only a size. Pin the object before issuing another grant.
       const key = s3.objectKey(mailboxId, transferId, index);
@@ -1499,11 +1731,47 @@ export class MailboxDurableObject extends DurableObject<Env> {
     return new Response(null, { status: 204 });
   }
 
+  private async handleDeleteSubscription(request: Request, mailboxId: string): Promise<Response> {
+    const body = await readLimited(request.body, 1024);
+    if (body === null) return jsonErr(413, "body_too_large");
+
+    const authErr = await this.verifyOwner(request, mailboxId, body);
+    if (authErr) return authErr;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(new TextDecoder().decode(body));
+    } catch {
+      return jsonErr(400, "invalid_json");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return jsonErr(400, "invalid_subscription_id");
+    }
+    const subId = (parsed as { subscription_id?: unknown }).subscription_id;
+    if (
+      typeof subId !== "string" ||
+      subId.length === 0 ||
+      subId.length > 128 ||
+      /[\s\u0000-\u001f\u007f]/.test(subId)
+    ) {
+      return jsonErr(400, "invalid_subscription_id");
+    }
+
+    const closeSub = this.subscriptions.get(subId);
+    if (closeSub) {
+      closeSub();
+    }
+    return new Response(null, { status: 204 });
+  }
+
   private async handleEvents(request: Request, mailboxId: string): Promise<Response> {
     const authErr = await this.verifyOwner(request, mailboxId, new Uint8Array(0));
     if (authErr) return authErr;
 
-    const supportsNotifications = new URL(request.url).searchParams.get("notification_ack") === "1";
+    const url = new URL(request.url);
+    const supportsNotifications = url.searchParams.get("notification_ack") === "1";
+    const supportsInline = url.searchParams.get("inline") === "1";
+    const subscriptionId = supportsInline ? bytesToHex(crypto.getRandomValues(new Uint8Array(16))) : "";
     let afterId = 0;
     const rawLastId = (request.headers.get("Last-Event-ID") ?? "").trim();
     if (/^\d+$/.test(rawLastId) && Number.isSafeInteger(Number(rawLastId))) {
@@ -1520,21 +1788,35 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const keepaliveMs = this.keepaliveMs;
     let subRef: Subscriber | null = null;
     let timer: ReturnType<typeof setInterval> | null = null;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
 
     const cleanup = () => {
       if (timer !== null) {
         clearInterval(timer);
         timer = null;
       }
+      if (subscriptionId) {
+        this.subscriptions.delete(subscriptionId);
+      }
       if (subRef) {
         this.subscribers.delete(subRef);
         this.notificationSubscribers.delete(subRef);
         subRef = null;
       }
+      if (streamController !== null) {
+        const ctrl = streamController;
+        streamController = null;
+        try {
+          ctrl.close();
+        } catch {
+          // Stream already closed.
+        }
+      }
     };
 
     const stream = new ReadableStream<Uint8Array>({
       start: (controller) => {
+        streamController = controller;
         const sub: Subscriber = {
           send: (chunk: Uint8Array) => {
             try {
@@ -1543,9 +1825,31 @@ export class MailboxDurableObject extends DurableObject<Env> {
               cleanup();
             }
           },
+          isAlive: () => {
+            if (controller.desiredSize === null) {
+              cleanup();
+              return false;
+            }
+            try {
+              controller.enqueue(new Uint8Array(0));
+              return true;
+            } catch {
+              cleanup();
+              return false;
+            }
+          },
+          inline: supportsInline,
         };
         subRef = sub;
         this.subscribers.add(sub);
+        if (subscriptionId) {
+          this.subscriptions.set(subscriptionId, cleanup);
+        }
+        if (request.signal?.aborted) {
+          cleanup();
+          return;
+        }
+        request.signal?.addEventListener("abort", cleanup, { once: true });
 
         controller.enqueue(utf8Bytes(": connected\n\n"));
         for (const row of backlogRows) {
@@ -1567,19 +1871,25 @@ export class MailboxDurableObject extends DurableObject<Env> {
         }, keepaliveMs);
       },
       cancel: () => {
+        streamController = null;
         cleanup();
       },
     });
 
     if (supportsNotifications) await this.scheduleNextAlarm();
 
+    const headers: Record<string, string> = {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-store",
+      Connection: "keep-alive",
+    };
+    if (subscriptionId) {
+      headers[INLINE_SUB_HEADER] = subscriptionId;
+    }
+
     return new Response(stream, {
       status: 200,
-      headers: {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-store",
-        Connection: "keep-alive",
-      },
+      headers,
     });
   }
 }
