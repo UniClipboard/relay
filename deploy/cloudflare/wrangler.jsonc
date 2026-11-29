@@ -22,6 +22,18 @@
       {
         "name": "MAILBOX_DO",
         "class_name": "MailboxDurableObject"
+      },
+      {
+        "name": "CREDENTIAL_DO",
+        "class_name": "CredentialDurableObject"
+      },
+      {
+        "name": "ACCOUNT_DO",
+        "class_name": "AccountDurableObject"
+      },
+      {
+        "name": "AUTHORITY_DO",
+        "class_name": "QuotaAuthorityDurableObject"
       }
     ]
   },
@@ -29,6 +41,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["MailboxDurableObject"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["CredentialDurableObject", "AccountDurableObject", "QuotaAuthorityDurableObject"]
     }
   ],
   // Non-secret runtime defaults for self-hosters / Deploy to Cloudflare button.
@@ -76,6 +92,18 @@
           {
             "name": "MAILBOX_DO",
             "class_name": "MailboxDurableObject"
+          },
+          {
+            "name": "CREDENTIAL_DO",
+            "class_name": "CredentialDurableObject"
+          },
+          {
+            "name": "ACCOUNT_DO",
+            "class_name": "AccountDurableObject"
+          },
+          {
+            "name": "AUTHORITY_DO",
+            "class_name": "QuotaAuthorityDurableObject"
           }
         ]
       },
