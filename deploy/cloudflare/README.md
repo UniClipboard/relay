@@ -104,6 +104,12 @@ Worker returns `429 monthly_quota_exceeded` with `Retry-After` when Cloud denies
 the reservation. Deploy the compatible Cloud verifier and its migration before
 deploying this Worker.
 
+The official production Worker uses the `CLOUD_VERIFY_SERVICE` HTTP service
+binding to call `uc-cloud` for both verification and quota reservations. The
+binding uses the same URL path, bearer secret, request body, and response
+handling. Deployments without the binding call `CLOUD_VERIFY_URL` over HTTP
+as before. A failed call over the binding follows the existing error path.
+
 ### Geo-Routed Dual S3 Storage (`global` R2 + `cn` COS)
 
 Requests from China (`request.cf.country === "CN"`) automatically route newly created transfers to the `"cn"` S3 profile when configured; all other requests route to `"global"`. Each transfer persists its `storage_profile` in Durable Object SQLite so chunk commits, cross-region downloads, ACK cleanup, and expired alarm sweeps always operate against the exact bucket where the transfer was created.
@@ -121,6 +127,12 @@ Optional `"cn"` profile non-secret vars:
 | `S3_CN_PRESIGN_TTL_SEC` | Optional presign TTL in seconds (defaults to `S3_PRESIGN_TTL_SEC` or `300`) |
 
 `/healthz` reports `storage_profiles` (e.g. `["global"]` or `["global", "cn"]`) without exposing credentials or endpoints.
+
+Worker logs record `relay_step` and `duration_ms` for Cloud verification, Cloud
+quota reservations, and the storage operations used for commit when an
+individual operation takes at least 250 ms. The storage steps identify the
+upload HEAD, snapshot copy, and snapshot HEAD. The timing fields contain no
+request payloads, object keys, or credentials.
 
 ### Production Secrets & Dry Run
 

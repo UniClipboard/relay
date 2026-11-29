@@ -10,6 +10,7 @@
  */
 
 import { base64UrlDecode, base64UrlEncode, bytesToHex, sha256, timingSafeEqualBytes, utf8Bytes } from "./crypto";
+import { timeRelayStep } from "./latency";
 
 export const ACCESS_KEY_HEADER = "X-Unic-Relay-Key";
 
@@ -24,6 +25,7 @@ export interface AuthEnv {
   CLOUD_VERIFY_URL?: string;
   CLOUD_VERIFY_SECRET?: string;
   CLOUD_VERIFY_CACHE_TTL_SEC?: string;
+  CLOUD_VERIFY_SERVICE?: Fetcher;
 }
 
 export interface AccessKeyResult {
@@ -130,14 +132,14 @@ export async function verifyCloudAccessKey(
   }
 
   const cacheTtlSec = parsePositiveInt(env.CLOUD_VERIFY_CACHE_TTL_SEC, DEFAULT_CLOUD_VERIFY_CACHE_TTL_SEC);
-  const fetchFn = options?.fetchFn ?? fetch;
+  const fetchFn = options?.fetchFn ?? cloudFetcher(env);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CLOUD_VERIFY_TIMEOUT_MS);
 
   let resp: Response;
   try {
-    resp = await fetchFn(verifyUrl, {
+    resp = await timeRelayStep("cloud_verify", () => fetchFn(verifyUrl, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${verifySecret}`,
@@ -146,7 +148,7 @@ export async function verifyCloudAccessKey(
       },
       body: JSON.stringify({ key_hash: keyHash }),
       signal: controller.signal,
-    });
+    }));
   } catch {
     return { allowed: false, status: 503, error: "auth_unavailable" };
   } finally {
@@ -201,6 +203,11 @@ export async function verifyCloudAccessKey(
   return allowed;
 }
 
+function cloudFetcher(env: AuthEnv): typeof fetch {
+  const service = env.CLOUD_VERIFY_SERVICE;
+  return service ? (input, init) => service.fetch(input, init) : fetch;
+}
+
 export async function reserveCloudTransfer(
   env: AuthEnv,
   keyHash: string,
@@ -212,7 +219,8 @@ export async function reserveCloudTransfer(
   if (!verifyUrl || !verifySecret) return unavailable();
 
   try {
-    const response = await fetch(verifyUrl, {
+    const send = cloudFetcher(env);
+    const response = await timeRelayStep("cloud_quota", () => send(verifyUrl, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${verifySecret}`,
@@ -223,7 +231,7 @@ export async function reserveCloudTransfer(
         reservation: { id: crypto.randomUUID(), bytes },
       }),
       signal: AbortSignal.timeout(CLOUD_VERIFY_TIMEOUT_MS),
-    });
+    }));
     const result = await response.json() as { reserved?: unknown; error?: unknown };
     if (response.ok && result?.reserved === true) return null;
     if (response.status === 429 && result?.error === "monthly_quota_exceeded") {

@@ -28,6 +28,7 @@ import {
   verifyOwnerAuth,
   VERSION,
 } from "./crypto";
+import { timeRelayStep } from "./latency";
 import {
   hasS3Profile,
   loadS3ConfigForProfile,
@@ -405,8 +406,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
     // No upload grant can write this key, including grants issued before the commit.
     const key = `${uploadKey}/committed/${crypto.randomUUID()}`;
     try {
-      await s3.copyObject(uploadKey, key, meta.etag);
-      const snapshot = await s3.headObject(key);
+      await timeRelayStep("storage_snapshot_copy", () => s3.copyObject(uploadKey, key, meta.etag));
+      const snapshot = await timeRelayStep("storage_snapshot_head", () => s3.headObject(key));
       if (snapshot?.size !== meta.size) throw new Error("Chunk size changed during copy");
       return { size: snapshot.size, key, etag: meta.etag };
     } catch (error) {
@@ -1033,7 +1034,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       const key = fallback?.key ?? s3.objectKey(mailboxId, transferId, index);
       let meta;
       try {
-        meta = await s3.headObject(key, nowMs);
+        meta = await timeRelayStep("storage_upload_head", () => s3.headObject(key, nowMs));
       } catch {
         return jsonErr(502, "storage_error");
       }
