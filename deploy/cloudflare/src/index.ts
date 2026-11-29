@@ -33,6 +33,7 @@ type RelayEnv = Env & AuthEnv;
 const MAX_PROJECTION_BODY_BYTES = 1024 * 1024;
 const AUTHORITY_CACHE_TTL_MS = 5_000;
 const DRAIN_CONCURRENCY = 20;
+const FIXED_INLINE_MAX_BYTES = 64 * 1024;
 
 let authorityCache: { state: AuthorityStateSnapshot; expiresAtMs: number } | null = null;
 
@@ -398,13 +399,20 @@ export default {
             headers: { "Content-Type": "application/json" },
           });
         }
-        return Response.json({
-          status: "ok",
-          service: "hyper-relay",
-          runtime: "cloudflare-workers",
-          storage: "s3-direct",
-          storage_profiles: configuredStorageProfiles(env),
-        });
+        return Response.json(
+          {
+            status: "ok",
+            service: "hyper-relay",
+            runtime: "cloudflare-workers",
+            storage: "s3-direct",
+            storage_profiles: configuredStorageProfiles(env),
+          },
+          {
+            headers: {
+              "X-Unic-Relay-Inline-Max-Bytes": String(FIXED_INLINE_MAX_BYTES),
+            },
+          }
+        );
       }
 
       if (url.pathname === "/_internal/projection") {
@@ -426,6 +434,7 @@ export default {
       const prefix = "/v1/relay/mailboxes/";
       const rawParts = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length).split("/") : [];
       const isCreateTransfer = request.method === "POST" && rawParts.length === 2 && rawParts[1] === "transfers";
+      const isEventsStream = request.method === "GET" && rawParts.length === 2 && rawParts[1] === "events";
 
       const authorityManaged = isAuthorityManaged(env);
       const authority = authorityManaged ? await getAuthorityState(env, isCreateTransfer) : null;
@@ -508,7 +517,9 @@ export default {
 
       const mailboxId = rawParts[0];
       const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(mailboxId));
-      const forwardedRequest = new Request(request, { headers: forwardedHeaders });
+      const forwardedRequest = isEventsStream
+        ? new Request(request, { headers: forwardedHeaders, signal: request.signal })
+        : new Request(request, { headers: forwardedHeaders });
       const resp = await stub.fetch(forwardedRequest);
       if (resp.status === 503 && authorityManaged) {
         clearAuthorityCache();
