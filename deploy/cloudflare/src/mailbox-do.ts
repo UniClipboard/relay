@@ -36,6 +36,7 @@ import {
   type PresignedURL,
   resolveStorageProfile,
   S3Client,
+  S3Error,
   type StorageProfile,
 } from "./s3";
 
@@ -48,6 +49,9 @@ const DEFAULT_EVENT_BUFFER = 128;
 const DEFAULT_KEEPALIVE_MS = 25_000;
 const MAX_INLINE_UPLOAD_URLS = 16;
 const OFFICIAL_RELAY_ORIGIN = "https://relay.uniclipboard.app";
+const FALLBACK_UPLOAD_BUDGET = 4 * (MAX_CHUNK_SIZE + GCM_TAG_SIZE);
+const FALLBACK_CLEANUP_RETRY_MS = 60_000;
+const FALLBACK_CLEANUP_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const NOTIFICATION_RETRY_MS = 1_000;
 const MAX_NOTIFICATION_RETRY_MS = 30_000;
 // An empty base64url availability bitmap contains only A characters.
@@ -77,8 +81,10 @@ type TransferRow = {
   storage_profile: string;
 };
 
-type CommittedChunk = { size: number; key: string; etag: string };
-type ChunkSizes = Record<string, number | CommittedChunk>;
+type CommittedChunk = { size: number; key: string; etag: string; fallback?: true };
+type FallbackChunk = { size: number; key: string; fallback: true };
+type ChunkSizes = Record<string, number | CommittedChunk | FallbackChunk>;
+type FallbackCleanupRow = { object_key: string; storage_profile: string; deadline_ms: number };
 type DownloadGrant = PresignedURL & { size: number };
 
 function readChunkSizes(tr: TransferRow): ChunkSizes {
@@ -121,6 +127,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
   // Serialize fallback and commit per chunk. Track storage mutations for cleanup.
   private readonly chunkOperations = new Map<string, Map<number, Promise<void> | null>>();
   private readonly deletingTransfers = new Set<string>();
+  private readonly fallbackWrites = new Set<string>();
+  private fallbackUploadBytes = 0;
   private readonly notificationSubscribers = new Set<Subscriber>();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -171,6 +179,13 @@ export class MailboxDurableObject extends DurableObject<Env> {
         ON notifications (next_attempt_ms) WHERE next_attempt_ms IS NOT NULL;
       CREATE INDEX IF NOT EXISTS transfer_expiry ON transfers_v2 (expires_at_ms);
       CREATE INDEX IF NOT EXISTS nonce_expiry ON nonces (expires_at_ms);
+      CREATE TABLE IF NOT EXISTS fallback_cleanup (
+        object_key TEXT PRIMARY KEY,
+        storage_profile TEXT NOT NULL,
+        next_attempt_ms INTEGER NOT NULL,
+        deadline_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS fallback_cleanup_due ON fallback_cleanup (next_attempt_ms);
     `);
 
     const cols = this.ctx.storage.sql
@@ -289,6 +304,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const candidates: number[] = [];
     if (tRows.length > 0 && tRows[0].m !== null) candidates.push(tRows[0].m);
     if (nRows.length > 0 && nRows[0].m !== null) candidates.push(nRows[0].m);
+    const cleanupDue = this.ctx.storage.sql
+      .exec<{ m: number | null }>("SELECT MIN(next_attempt_ms) AS m FROM fallback_cleanup").one().m;
+    if (cleanupDue !== null) candidates.push(cleanupDue);
     if (this.notificationSubscribers.size > 0) {
       const { m } = this.ctx.storage.sql.exec<{ m: number | null }>(
         `SELECT MIN(n.next_attempt_ms) AS m FROM notifications n
@@ -306,7 +324,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Math.max(earliest, Date.now()));
   }
 
-  private async sweepExpired(mailboxId: string | null, nowMs: number): Promise<void> {
+  private sweepExpired(mailboxId: string | null, nowMs: number): Promise<void> {
     this.ctx.storage.sql.exec("DELETE FROM nonces WHERE expires_at_ms <= ?", nowMs);
     const expiredTransfers = this.ctx.storage.sql
       .exec<TransferRow>(
@@ -315,10 +333,42 @@ export class MailboxDurableObject extends DurableObject<Env> {
       )
       .toArray();
 
-    if (expiredTransfers.length > 0) {
-      const mbId = mailboxId ?? this.getMailboxId();
-      await Promise.all(expiredTransfers.map((tr) => this.deleteStoredTransfer(mbId, tr)));
-    }
+    if (expiredTransfers.length === 0) return Promise.resolve();
+    const mbId = mailboxId ?? this.getMailboxId();
+    const cleanup = Promise.all(expiredTransfers.map((tr) => this.deleteStoredTransfer(mbId, tr))).then(() => undefined);
+    this.ctx.waitUntil(cleanup);
+    return cleanup;
+  }
+
+  private clearFallbackCleanup(key: string): void {
+    this.ctx.storage.sql.exec("DELETE FROM fallback_cleanup WHERE object_key = ?", key);
+  }
+
+  private async reconcileFallbackCleanup(nowMs: number): Promise<void> {
+    const due = this.ctx.storage.sql.exec<FallbackCleanupRow>(
+      `SELECT object_key, storage_profile, deadline_ms FROM fallback_cleanup
+       WHERE next_attempt_ms <= ? ORDER BY next_attempt_ms LIMIT 32`,
+      nowMs
+    ).toArray();
+    await Promise.all(due.map(async ({ object_key: key, storage_profile, deadline_ms }) => {
+      this.ctx.storage.sql.exec(
+        "UPDATE fallback_cleanup SET next_attempt_ms = ? WHERE object_key = ?",
+        nowMs + FALLBACK_CLEANUP_RETRY_MS,
+        key
+      );
+      if (this.fallbackWrites.has(key)) return;
+      const profile = parseStorageProfile(storage_profile);
+      const s3 = hasS3Profile(this.env, profile) ? this.getS3ClientForProfile(profile) : null;
+      if (!s3) return;
+      try {
+        // A missing object can still appear after the storage request timed out.
+        if (nowMs < deadline_ms && !await s3.headObject(key)) return;
+        await s3.deleteObject(key);
+        this.clearFallbackCleanup(key);
+      } catch {
+        // Keep the durable record for the next alarm.
+      }
+    }));
   }
 
   private getTransfer(transferId: string): TransferRow | undefined {
@@ -400,11 +450,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
         });
       }
     }
-    // Update deadlines while object cleanup is in flight.
-    await Promise.all([
-      this.sweepExpired(this.getMailboxId(), nowMs),
-      this.scheduleNextAlarm(),
-    ]);
+    const expiredCleanup = this.sweepExpired(this.getMailboxId(), nowMs);
+    await this.reconcileFallbackCleanup(nowMs);
+    await Promise.all([expiredCleanup, this.scheduleNextAlarm()]);
   }
 
   private resolveOrigin(request: Request): string {
@@ -754,10 +802,12 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const validated = this.validateEnvelope(env, effectiveMaxBytes, nowMs);
     if (validated instanceof Response) return validated;
 
-    await this.sweepExpired(mailboxId, nowMs);
+    this.sweepExpired(mailboxId, nowMs);
 
     // Serialize transfer creation while Cloud commits the quota reservation.
     return this.ctx.blockConcurrencyWhile(async () => {
+      const signingAtMs = Date.now();
+      if (signingAtMs >= validated.expiresAtMs) return jsonErr(400, "expired");
       if (this.deletingTransfers.has(env.transfer_id) || this.getTransfer(env.transfer_id)) {
         return jsonErr(409, "already_exists");
       }
@@ -766,18 +816,20 @@ export class MailboxDurableObject extends DurableObject<Env> {
       if (activeCount >= this.maxTransfers) return jsonErr(429, "mailbox_full");
 
       const inlineCount = Math.min(env.total_chunks, MAX_INLINE_UPLOAD_URLS);
-      const presignTtl = this.presignTtlFor(nowMs, validated.expiresAtMs, s3.presignTtlSec);
+      const presignTtl = this.presignTtlFor(signingAtMs, validated.expiresAtMs, s3.presignTtlSec);
       const uploadUrls = await Promise.all(
         Array.from({ length: inlineCount }, async (_, i) => {
-          const signed = await s3.presignPut(s3.objectKey(mailboxId, env.transfer_id, i), presignTtl, nowMs);
+          const signed = await s3.presignPut(s3.objectKey(mailboxId, env.transfer_id, i), presignTtl, signingAtMs);
           return { index: i, ...signed };
         })
       );
 
+      if (Date.now() >= validated.expiresAtMs) return jsonErr(400, "expired");
       const cloudKeyHash = request.headers.get("X-Internal-Cloud-Key-Hash");
       if (cloudKeyHash) {
         const denied = await reserveCloudTransfer(this.env, cloudKeyHash, env.total_ciphertext_bytes);
         if (denied) return denied;
+        if (Date.now() >= validated.expiresAtMs) return jsonErr(400, "expired");
       }
 
       const availableB64 = encodeBitmap(newBitmap(env.total_chunks));
@@ -840,45 +892,86 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
     return this.withChunkOperation(transferId, index, async (operations) => {
       const limit = Math.min(tr.chunk_size + GCM_TAG_SIZE, tr.total_ciphertext_bytes);
-      const body = await readLimited(request.body, limit).catch(() => undefined);
-      if (body === undefined) return jsonErr(400, "invalid_body");
-      if (body === null) return jsonErr(413, "chunk_too_large");
-      if (body.byteLength === 0 || (tr.total_chunks === 1 && body.byteLength !== tr.total_ciphertext_bytes)) {
-        return jsonErr(400, "size_mismatch");
+      if (limit > FALLBACK_UPLOAD_BUDGET - this.fallbackUploadBytes) {
+        return Response.json({ error: "upload_busy" }, { status: 429, headers: { "Retry-After": "1" } });
       }
+      this.fallbackUploadBytes += limit;
+      try {
+        const body = await readLimited(request.body, limit).catch(() => undefined);
+        if (body === undefined) return jsonErr(400, "invalid_body");
+        if (body === null) return jsonErr(413, "chunk_too_large");
+        if (body.byteLength === 0 || (tr.total_chunks === 1 && body.byteLength !== tr.total_ciphertext_bytes)) {
+          return jsonErr(400, "size_mismatch");
+        }
 
-      const envelope = JSON.parse(tr.envelope_json) as Envelope;
-      const expected = base64UrlDecode(envelope.chunk_hashes[index]);
-      const digest = await sha256(body);
-      if (!expected || !timingSafeEqualBytes(digest, expected)) return jsonErr(400, "chunk_hash_mismatch");
+        const envelope = JSON.parse(tr.envelope_json) as Envelope;
+        const expected = base64UrlDecode(envelope.chunk_hashes[index]);
+        const digest = await sha256(body);
+        if (!expected || !timingSafeEqualBytes(digest, expected)) return jsonErr(400, "chunk_hash_mismatch");
 
-      const latest = this.getTransfer(transferId);
-      if (!latest || latest.expires_at_ms <= Date.now() || this.chunkOperations.get(transferId) !== operations) {
-        return jsonErr(410, "gone");
+        const latest = this.getCurrentTransfer(tr);
+        if (!latest || latest.expires_at_ms <= Date.now() || this.chunkOperations.get(transferId) !== operations) {
+          return jsonErr(410, "gone");
+        }
+        const registered = this.ctx.storage.sql
+          .exec("SELECT 1 FROM senders WHERE token_hash = ?", sender.token_hash)
+          .toArray();
+        if (registered.length === 0) return jsonErr(403, "forbidden");
+        const bitmap = decodeBitmap(latest.available_b64, latest.total_chunks);
+        if (bitmap && hasBit(bitmap, index)) return new Response(null, { status: 204 });
+
+        // Count staged fallback bytes against the same budget as committed bytes.
+        // Keep the size after an ambiguous storage failure so retries cannot exceed it.
+        const sizes = readChunkSizes(latest);
+        const previous = sizes[index];
+        if (previous && typeof previous !== "number" && previous.fallback) {
+          return new Response(null, { status: 204 });
+        }
+        sizes[index] = body.byteLength;
+        if (totalChunkBytes(sizes) > latest.total_ciphertext_bytes) return jsonErr(413, "payload_too_large");
+        this.saveChunkState(transferId, latest.available_b64, sizes);
+
+        // Each attempt has its own key outside the sender's presigned PUT grants.
+        const key = `${s3.objectKey(mailboxId, transferId, index)}/fallback/${crypto.randomUUID()}`;
+        const startedAtMs = Date.now();
+        this.ctx.storage.sql.exec(
+          "INSERT INTO fallback_cleanup VALUES (?, ?, ?, ?)",
+          key, profile, startedAtMs + FALLBACK_CLEANUP_RETRY_MS, startedAtMs + FALLBACK_CLEANUP_WINDOW_MS
+        );
+        await this.scheduleNextAlarm();
+        const isActive = () => latest.expires_at_ms > Date.now() && this.chunkOperations.get(transferId) === operations;
+        if (!isActive()) {
+          this.clearFallbackCleanup(key);
+          return jsonErr(410, "gone");
+        }
+
+        this.fallbackWrites.add(key);
+        const writing = s3.putObject(key, body, digest).then(async () => {
+          if (!isActive()) {
+            // The transfer row is gone or about to expire. Keep the record if DELETE fails.
+            await s3.deleteObject(key).then(() => this.clearFallbackCleanup(key), () => undefined);
+            return jsonErr(410, "gone");
+          }
+
+          const current = this.getTransfer(transferId)!;
+          const currentSizes = readChunkSizes(current);
+          currentSizes[index] = { size: body.byteLength, key, fallback: true };
+          this.ctx.storage.transactionSync(() => {
+            this.saveChunkState(transferId, current.available_b64, currentSizes);
+            this.clearFallbackCleanup(key);
+          });
+          return new Response(null, { status: 204 });
+        }, (error: unknown) => {
+          if (error instanceof S3Error && error.status < 500 && error.status !== 408) {
+            this.clearFallbackCleanup(key);
+          }
+          return isActive() ? jsonErr(502, "storage_error") : jsonErr(410, "gone");
+        }).finally(() => this.fallbackWrites.delete(key));
+        operations.set(index, writing.then(() => undefined, () => undefined));
+        return await writing;
+      } finally {
+        this.fallbackUploadBytes -= limit;
       }
-      const registered = this.ctx.storage.sql
-        .exec("SELECT 1 FROM senders WHERE token_hash = ?", sender.token_hash)
-        .toArray();
-      if (registered.length === 0) return jsonErr(403, "forbidden");
-      const bitmap = decodeBitmap(latest.available_b64, latest.total_chunks);
-      if (bitmap && hasBit(bitmap, index)) return new Response(null, { status: 204 });
-
-      // Count staged fallback bytes against the same budget as committed bytes.
-      // Keep the size after an ambiguous storage failure so retries cannot exceed it.
-      const sizes = readChunkSizes(latest);
-      sizes[index] = body.byteLength;
-      if (totalChunkBytes(sizes) > latest.total_ciphertext_bytes) return jsonErr(413, "payload_too_large");
-      this.saveChunkState(transferId, latest.available_b64, sizes);
-
-      const key = s3.objectKey(mailboxId, transferId, index);
-      const writing = s3.putObject(key, body, digest);
-      operations.set(index, writing);
-      const failed = await writing.then(() => false, () => true);
-      if (latest.expires_at_ms <= Date.now() || this.chunkOperations.get(transferId) !== operations) {
-        return jsonErr(410, "gone");
-      }
-      if (failed) return jsonErr(502, "storage_error");
-      return new Response(null, { status: 204 });
     });
   }
 
@@ -894,7 +987,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (!sender) return jsonErr(403, "forbidden");
 
     const nowMs = Date.now();
-    await this.sweepExpired(mailboxId, nowMs);
+    this.sweepExpired(mailboxId, nowMs);
 
     const tr = this.getTransfer(transferId);
     if (!tr) return jsonErr(404, "not_found");
@@ -924,7 +1017,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (!sender) return jsonErr(403, "forbidden");
 
     const nowMs = Date.now();
-    await this.sweepExpired(mailboxId, nowMs);
+    this.sweepExpired(mailboxId, nowMs);
 
     const tr = this.getTransfer(transferId);
     if (!tr) return jsonErr(404, "not_found");
@@ -935,7 +1028,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (!s3) return jsonErr(503, "s3_not_configured");
 
     return this.withChunkOperation(transferId, index, async (operations) => {
-      const key = s3.objectKey(mailboxId, transferId, index);
+      const entry = readChunkSizes(tr)[index];
+      const fallback = entry && typeof entry !== "number" && entry.fallback ? entry : undefined;
+      const key = fallback?.key ?? s3.objectKey(mailboxId, transferId, index);
       let meta;
       try {
         meta = await s3.headObject(key, nowMs);
@@ -952,6 +1047,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
       const maxChunk = beforeCopy.chunk_size + GCM_TAG_SIZE;
       if (meta.size <= 0 || meta.size > maxChunk ||
+          (fallback && meta.size !== fallback.size) ||
           (beforeCopy.total_chunks === 1 && meta.size !== beforeCopy.total_ciphertext_bytes)) {
         const cleanup = this.removeRejectedChunk(s3, key, tr, index);
         operations.set(index, cleanup);
@@ -960,11 +1056,16 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }
 
       const committed = readChunkSizes(beforeCopy)[index];
-      if (committed && typeof committed !== "number" && committed.size === meta.size && committed.etag === meta.etag) {
+      if (committed && typeof committed !== "number" && "etag" in committed &&
+          committed.size === meta.size && committed.etag === meta.etag) {
         return new Response(null, { status: 204 });
       }
 
-      const committing = this.snapshotChunk(s3, key, meta).then(async (snapshot) => {
+      // A fallback key already holds the verified bytes and has no public PUT grant.
+      const snapshotting = fallback
+        ? Promise.resolve<CommittedChunk>({ size: meta.size, key, etag: meta.etag, fallback: true })
+        : this.snapshotChunk(s3, key, meta);
+      const committing = snapshotting.then(async (snapshot) => {
         // Sign before re-reading the transfer so the state update and live publication stay synchronous.
         const signAtMs = Date.now();
         const canSendGrant = tr.total_chunks === 1 && index === 0 && this.subscribers.size > 0 &&
@@ -981,7 +1082,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
         }
         const sizes = readChunkSizes(latest);
         const previous = sizes[index];
-        if (previous && typeof previous !== "number" && previous.size === snapshot.size && previous.etag === snapshot.etag) {
+        if (previous && typeof previous !== "number" && "etag" in previous &&
+            previous.size === snapshot.size && previous.etag === snapshot.etag) {
           await s3.deleteObject(snapshot.key).catch(() => undefined);
           return new Response(null, { status: 204 });
         }
@@ -1031,7 +1133,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         }
         if (this.notificationSubscribers.size > 0) await this.scheduleNextAlarm();
 
-        if (previous && typeof previous !== "number") {
+        if (previous && typeof previous !== "number" && previous.key !== snapshot.key) {
           await s3.deleteObject(previous.key).catch(() => undefined);
         }
         return new Response(null, { status: 204 });
@@ -1045,7 +1147,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const authErr = await this.verifyOwner(request, mailboxId, new Uint8Array(0));
     if (authErr) return authErr;
 
-    await this.sweepExpired(mailboxId, Date.now());
+    this.sweepExpired(mailboxId, Date.now());
     const rows = this.ctx.storage.sql.exec<TransferRow>("SELECT * FROM transfers_v2").toArray();
     const transfers = rows.map((tr) => ({
       transfer_id: tr.transfer_id,
@@ -1066,7 +1168,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (authErr) return authErr;
 
     const nowMs = Date.now();
-    await this.sweepExpired(mailboxId, nowMs);
+    this.sweepExpired(mailboxId, nowMs);
     const tr = this.getTransfer(transferId);
     if (!tr) return jsonErr(404, "not_found");
     const bm = decodeBitmap(tr.available_b64, tr.total_chunks);
@@ -1102,6 +1204,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }
     }
 
+    if (!("etag" in chunk)) return jsonErr(404, "not_found");
     return Response.json(await this.presignDownload(s3, chunk, tr.expires_at_ms, nowMs));
   }
 

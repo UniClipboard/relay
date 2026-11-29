@@ -12,7 +12,7 @@ const EMPTY_PAYLOAD_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca4
 const UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD";
 const DEFAULT_PRESIGN_TTL_SEC = 300;
 const MAX_PRESIGN_TTL_SEC = 1800;
-const PUT_TIMEOUT_MS = 30_000;
+const STORAGE_REQUEST_TIMEOUT_MS = 30_000;
 
 export type StorageProfile = "global" | "cn";
 
@@ -280,7 +280,9 @@ export class S3Client {
     return fetch(`${scheme}://${host}${canonicalUri}`, {
       method,
       headers: { ...headers, Authorization: authHeader },
-      ...(body && { body, redirect: "manual", signal: AbortSignal.timeout(PUT_TIMEOUT_MS) }),
+      body,
+      redirect: "manual",
+      signal: AbortSignal.timeout(STORAGE_REQUEST_TIMEOUT_MS),
     });
   }
 

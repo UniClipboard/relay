@@ -316,15 +316,15 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     expect(otherStore.size).toBe(0);
     expect((await fixture.ownerRequest("GET", fixture.chunk)).status).toBe(404);
 
-    expect((await commit()).status).toBe(204);
-    expect((await commit()).status).toBe(204);
-    expect((await fixture.upload()).status).toBe(204);
-    expect(fallbackWrites).toBe(2);
     const overwrite = await fetch(grant.upload_urls[0].url, {
       method: "PUT",
       body: new Uint8Array(fixture.ciphertext.length),
     });
     expect(overwrite.status).toBe(200);
+    expect((await commit()).status).toBe(204);
+    expect((await commit()).status).toBe(204);
+    expect((await fixture.upload()).status).toBe(204);
+    expect(fallbackWrites).toBe(1);
     const download = await fixture.ownerRequest("GET", fixture.chunk);
     expect(download.status).toBe(200);
     const downloadGrant = await download.json<{ url: string }>();
@@ -492,9 +492,14 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
         ? runDurableObjectAlarm(fixture.stub)
         : fixture.relay(fixture.transfer, { method: "DELETE", headers: fixture.auth });
       await vi.waitFor(async () => {
-        const listed = await fixture.ownerRequest("GET", `${fixture.mailbox}/transfers`);
-        expect((await listed.json<{ transfers: unknown[] }>()).transfers).toHaveLength(0);
+        const count = await runInDurableObject(fixture.stub, (_instance, state) =>
+          state.storage.sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM transfers_v2").one().count
+        );
+        expect(count).toBe(0);
       });
+      const listed = await fixture.ownerRequest("GET", `${fixture.mailbox}/transfers`);
+      expect(listed.status).toBe(200);
+      expect((await listed.json<{ transfers: unknown[] }>()).transfers).toHaveLength(0);
       expect((await fixture.create()).status).toBe(409);
       released = true;
       expect((await uploading).status).toBe(410);
@@ -505,6 +510,122 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       released = true;
       await uploading;
     }
+  });
+
+  it("serves live requests while expiry cleanup waits for a fallback PUT", async () => {
+    const fixture = await fallbackFixture();
+    expect((await fixture.create()).status).toBe(200);
+    let started = false;
+    let released = false;
+    fallbackPut = async () => {
+      started = true;
+      while (!released) await scheduler.wait(5);
+    };
+    const uploading = fixture.upload();
+    try {
+      await vi.waitFor(() => expect(started).toBe(true));
+      await runInDurableObject(fixture.stub, (_instance, state) => {
+        state.storage.sql.exec("UPDATE transfers_v2 SET expires_at_ms = ?", Date.now() - 1);
+      });
+      await vi.waitFor(async () => {
+        const listed = await fixture.ownerRequest("GET", `${fixture.mailbox}/transfers`);
+        expect(listed.status).toBe(200);
+        expect((await listed.json<{ transfers: unknown[] }>()).transfers).toHaveLength(0);
+      });
+      expect((await fixture.create()).status).toBe(409);
+    } finally {
+      released = true;
+      expect((await uploading).status).toBe(410);
+    }
+    await vi.waitFor(() => expect(mockGlobalObjects.size).toBe(0));
+  });
+
+  it("rejects transfer creation that expires during grant signing", async () => {
+    const fixture = await fallbackFixture();
+    fixture.envelope.expires_ms = Date.now() + 1_000;
+    const presignPut = S3Client.prototype.presignPut;
+    vi.spyOn(S3Client.prototype, "presignPut").mockImplementationOnce(async function (this: S3Client, ...args) {
+      while (Date.now() < fixture.envelope.expires_ms) await scheduler.wait(5);
+      return presignPut.apply(this, args);
+    });
+    const create = await fixture.create();
+    expect(create.status).toBe(400);
+    expect(await create.json()).toEqual({ error: "expired" });
+    const list = await fixture.ownerRequest("GET", `${fixture.mailbox}/transfers`);
+    expect((await list.json<{ transfers: unknown[] }>()).transfers).toHaveLength(0);
+  });
+
+  it("reserves the mailbox fallback byte budget until storage writes settle", async () => {
+    const fixture = await fallbackFixture(env, {
+      chunk_size: 4 * 1024 * 1024,
+      total_chunks: 5,
+      total_ciphertext_bytes: 21 * 1024 * 1024,
+      chunk_hashes: Array(5).fill(vector.transfer.envelope.chunk_hashes[0]),
+    });
+    expect((await fixture.create()).status).toBe(200);
+    let started = 0;
+    let released = false;
+    fallbackPut = async () => {
+      started++;
+      while (!released) await scheduler.wait(5);
+    };
+    const upload = (index: number) => fixture.relay(`${fixture.transfer}/chunks/${index}/upload`, {
+      method: "PUT",
+      headers: fixture.auth,
+      body: fixture.ciphertext,
+    });
+    const pending = Array.from({ length: 4 }, (_, index) => upload(index));
+    try {
+      await vi.waitFor(() => expect(started).toBe(4));
+      const busy = await upload(4);
+      expect(busy.status).toBe(429);
+      expect(busy.headers.get("Retry-After")).toBe("1");
+      expect(await busy.json()).toEqual({ error: "upload_busy" });
+    } finally {
+      released = true;
+      expect((await Promise.all(pending)).map((response) => response.status)).toEqual([204, 204, 204, 204]);
+    }
+    expect((await upload(4)).status).toBe(204);
+    expect((await fixture.relay(fixture.transfer, { method: "DELETE", headers: fixture.auth })).status).toBe(204);
+    expect(mockGlobalObjects.size).toBe(0);
+  });
+
+  it("cleans a late storage PUT after cancellation and same-ID recreation", async () => {
+    const fixture = await fallbackFixture();
+    expect((await fixture.create()).status).toBe(200);
+    let latePath = "";
+    fallbackPut = async (request) => {
+      latePath = new URL(request.url).pathname;
+      throw new DOMException("Storage request timed out", "TimeoutError");
+    };
+    expect((await fixture.upload()).status).toBe(502);
+    expect((await fixture.relay(fixture.transfer, { method: "DELETE", headers: fixture.auth })).status).toBe(204);
+
+    const dueCleanup = async () => {
+      const count = await runInDurableObject(fixture.stub, (_instance, state) => {
+        state.storage.sql.exec("UPDATE fallback_cleanup SET next_attempt_ms = ?", Date.now());
+        return state.storage.sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM fallback_cleanup").one().count;
+      });
+      expect(count).toBe(1);
+      expect(await runDurableObjectAlarm(fixture.stub)).toBe(true);
+    };
+    await dueCleanup();
+    expect(mockGlobalObjects.size).toBe(0);
+
+    fallbackPut = null;
+    expect((await fixture.create()).status).toBe(200);
+    expect((await fixture.upload()).status).toBe(204);
+    expect(mockGlobalObjects.has(latePath)).toBe(false);
+    mockGlobalObjects.set(latePath, fixture.ciphertext);
+    await dueCleanup();
+    expect(mockGlobalObjects.has(latePath)).toBe(false);
+    expect(mockGlobalObjects.size).toBe(1);
+    const remaining = await runInDurableObject(fixture.stub, (_instance, state) =>
+      state.storage.sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM fallback_cleanup").one().count
+    );
+    expect(remaining).toBe(0);
+    expect((await fixture.relay(fixture.transfer, { method: "DELETE", headers: fixture.auth })).status).toBe(204);
+    expect(mockGlobalObjects.size).toBe(0);
   });
 
   async function notificationFixture() {

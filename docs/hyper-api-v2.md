@@ -41,7 +41,9 @@ At `https://relay.uniclipboard.app`, the Cloudflare Worker includes an optional 
 2. Send `PUT /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}/upload` using the authenticated Relay transport and its redirect policy. Send the usual `X-Unic-Relay-Key`, the transfer's `Authorization: Bearer <delivery_token>`, and the original encrypted chunk as the raw `application/octet-stream` body. The client constructs the path locally.
 3. On `204`, call the existing commit operation. The upload stages the object in the transfer's persisted storage profile. Commit snapshots the object, updates the bitmap, and publishes `chunk_ready`. Receivers download the snapshot using presigned GET and perform their existing ciphertext verification.
 
-The Worker validates sender ownership, transfer lifetime, chunk index, size, and the ciphertext SHA-256 from the envelope. Staged and committed bytes share the original transfer budget. Upload retries use the same transfer, index, and ciphertext and do not make another Cloud quota reservation. A successful replay for a committed chunk returns `204` without rewriting the object. Cancellation, ACK, and expiry remove the transfer and wait for in-flight fallback writes before deleting the objects. Bucket lifecycle rules cover interrupted cleanup.
+The Worker validates sender ownership, transfer lifetime, chunk index, size, and the ciphertext SHA-256 from the envelope. Staged and committed bytes share the original transfer budget. The Worker stages each fallback attempt at a private key outside the sender's presigned PUT grants. Commit uses that validated object as the snapshot. A repeated upload of an already staged or committed chunk returns `204` without rewriting the object or reserving more Cloud quota.
+
+The Worker reserves each request's maximum body size against a per-mailbox budget of four maximum-size ciphertext chunks until the upload settles. Cancellation, ACK, and expiry invalidate the transfer before object cleanup. If object storage does not confirm a PUT's outcome, the Worker retries cleanup from a record that survives transfer removal. It checks for late writes for up to 24 hours. Bucket lifecycle rules cover writes that outlast this window.
 
 | Status | Error | Meaning |
 |---|---|---|
@@ -51,7 +53,7 @@ The Worker validates sender ownership, transfer lifetime, chunk index, size, and
 | `405` | `method_not_allowed` | The upload requires PUT. |
 | `409` | `upload_in_progress` | A fallback upload or commit already holds this chunk. |
 | `413` | `chunk_too_large`, `payload_too_large` | The chunk or combined staged and committed bytes exceed the transfer budget. |
-| `429` | `rate_limited` | The existing Worker rate limit denied the request. |
+| `429` | `rate_limited`, `upload_busy` | The Worker rate limit or the per-mailbox upload budget denied the request. Follow `Retry-After`. |
 | `502` / `503` | `storage_error` / `s3_not_configured`, `auth_unavailable` | Storage write, storage configuration, or authentication service error. |
 
 Keep server errors and client diagnostics categorical. The Go Relay and self-hosted Worker origins use the presigned contract.
