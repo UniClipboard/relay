@@ -75,10 +75,28 @@ function withCfCountry(req: Request, country: string): Request {
   return req;
 }
 
-async function readSSEFrame(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> {
-  const { value, done } = await reader.read();
-  if (done) throw new Error("Expected an SSE frame");
-  return new TextDecoder().decode(value);
+async function readSSEFrame(reader: ReadableStreamDefaultReader<Uint8Array>, includeKeepalives = false): Promise<string> {
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error("Expected an SSE frame");
+    const frame = new TextDecoder().decode(value);
+    if (includeKeepalives || frame !== ": keepalive\n\n") return frame;
+  }
+}
+
+type AvailabilityFrame = {
+  id?: string;
+  event: string;
+  transfer_id: string;
+  notification_id?: string;
+  envelope?: { transfer_id: string };
+  available_bitmap: string;
+  chunk_index?: number;
+  download_grant?: { url: string; size: number };
+};
+
+function availability(frame: string): AvailabilityFrame {
+  return JSON.parse(frame.split("\n").find((line) => line.startsWith("data: "))!.slice(6));
 }
 
 describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
@@ -170,6 +188,236 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
+
+  async function notificationFixture() {
+    const owner = await importSeedKey(vector.keys.recipient.seed);
+    const other = await importSeedKey(vector.keys.sender.seed);
+    const mailboxId = (await deriveMailboxId(ORIGIN, owner.pub))!;
+    const otherMailboxId = (await deriveMailboxId(ORIGIN, other.pub))!;
+    const mailboxPath = `/v1/relay/mailboxes/${mailboxId}`;
+    const token = "delivery-token-notification-fixture";
+    const senderHeaders = { Authorization: `Bearer ${token}` };
+    const ownerFetch = async (path: string, method = "GET", lastEventID?: string, signer = owner) =>
+      SELF.fetch(`${ORIGIN}${path}`, {
+        method,
+        headers: {
+          ...await signOwnerHeaders(signer, method, path, new Uint8Array(0), crypto.randomUUID()),
+          ...(lastEventID ? { "Last-Event-ID": lastEventID } : {}),
+        },
+      });
+    expect((await ownerFetch(`${mailboxPath}/senders/${await tokenHashHex(token)}`, "PUT")).status).toBe(204);
+
+    async function subscribe(supportsNotifications = true, lastEventID?: string) {
+      const path = `${mailboxPath}/events${supportsNotifications ? "?notification_ack=1" : ""}`;
+      const response = await ownerFetch(path, "GET", lastEventID);
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      expect(await readSSEFrame(reader)).toBe(": connected\n\n");
+      return reader;
+    }
+
+    async function create(totalChunks = 1, ttlMs = 60_000) {
+      const ciphertexts = vector.transfer.ciphertexts_hex.slice(0, totalChunks).map(hexToBytes);
+      const now = Date.now();
+      const envelope = {
+        ...vector.transfer.envelope,
+        transfer_id: crypto.randomUUID().replaceAll("-", ""),
+        created_ms: now,
+        expires_ms: now + ttlMs,
+        total_chunks: totalChunks,
+        chunk_size: totalChunks === 1 ? ciphertexts[0].length : vector.transfer.envelope.chunk_size,
+        total_ciphertext_bytes: ciphertexts.reduce((sum, value) => sum + value.length, 0),
+        chunk_hashes: vector.transfer.envelope.chunk_hashes.slice(0, totalChunks),
+      };
+      const path = `${mailboxPath}/transfers/${envelope.transfer_id}`;
+      const response = await SELF.fetch(`${ORIGIN}${mailboxPath}/transfers`, {
+        method: "POST",
+        headers: senderHeaders,
+        body: JSON.stringify(envelope),
+      });
+      expect(response.status).toBe(200);
+      const { upload_urls: urls } = await response.json<{ upload_urls: { url: string }[] }>();
+      async function commit(index: number) {
+        expect((await fetch(urls[index].url, { method: "PUT", body: ciphertexts[index] })).status).toBe(200);
+        const result = await SELF.fetch(`${ORIGIN}${path}/chunks/${index}/commit`, {
+          method: "POST",
+          headers: senderHeaders,
+        });
+        expect(result.status).toBe(204);
+      }
+      return { path, envelope, ciphertexts, commit };
+    }
+
+    const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(mailboxId));
+    return { stub, mailboxPath, otherMailboxId, other, senderHeaders, ownerFetch, subscribe, create };
+  }
+
+  it("offers notification acknowledgment with live retry, owner authentication, and independent cleanup", async () => {
+    const fixture = await notificationFixture();
+    const { mailboxPath, ownerFetch } = fixture;
+    const receiver = await fixture.subscribe();
+    const legacy = await fixture.subscribe(false);
+    try {
+      const transfer = await fixture.create();
+      // The receiver drops the announcement and the first availability frame.
+      await readSSEFrame(receiver);
+      await readSSEFrame(legacy);
+      const commitStarted = Date.now();
+      await transfer.commit(0);
+      const first = availability(await readSSEFrame(receiver));
+      const firstSeen = Date.now();
+      expect(first.notification_id).toMatch(/^[0-9a-f]{32}$/);
+      expect(first.envelope?.transfer_id).toBe(transfer.envelope.transfer_id);
+      expect(first.download_grant?.size).toBe(transfer.ciphertexts[0].length);
+      const legacyFrame = availability(await readSSEFrame(legacy));
+      expect(legacyFrame.notification_id).toBeUndefined();
+      expect(legacyFrame.download_grant?.size).toBe(transfer.ciphertexts[0].length);
+
+      const ackPath = `${mailboxPath}/notifications/${first.notification_id}/ack`;
+      expect((await SELF.fetch(`${ORIGIN}${ackPath}`, { method: "POST", headers: fixture.senderHeaders })).status).toBe(401);
+      expect((await ownerFetch(ackPath, "POST", undefined, fixture.other)).status).toBe(401);
+      const otherPath = `/v1/relay/mailboxes/${fixture.otherMailboxId}/notifications/${first.notification_id}/ack`;
+      expect((await ownerFetch(otherPath, "POST", undefined, fixture.other)).status).toBe(204);
+
+      expect(await readSSEFrame(receiver, true)).toBe(": keepalive\n\n");
+      const retryFrame = await readSSEFrame(receiver);
+      const retrySeen = Date.now();
+      const retry = availability(retryFrame);
+      expect(retry.notification_id).toBe(first.notification_id);
+      expect(retry.envelope?.transfer_id).toBe(first.transfer_id);
+      expect(retry.available_bitmap).toBe(first.available_bitmap);
+      expect(retryFrame.startsWith("event: chunk_ready\n")).toBe(true);
+      expect(retry.id).toBeUndefined();
+      expect(retry.chunk_index).toBeUndefined();
+      expect(retry.download_grant).toBeUndefined();
+      expect(retrySeen - firstSeen).toBeGreaterThanOrEqual(750);
+      expect(retrySeen - firstSeen).toBeLessThan(3_000);
+      expect(await readSSEFrame(legacy, true)).toBe(": keepalive\n\n");
+
+      // Drop the first acknowledgment before it reaches the Worker.
+      const duplicate = availability(await readSSEFrame(receiver));
+      expect(duplicate.notification_id).toBe(first.notification_id);
+      expect((await ownerFetch(ackPath, "POST")).status).toBe(204);
+      expect((await ownerFetch(ackPath, "POST")).status).toBe(204);
+      const grantResponse = await ownerFetch(`${transfer.path}/chunks/0`);
+      expect(grantResponse.status).toBe(200);
+      const grant = await grantResponse.json<{ url: string }>();
+      const object = await fetch(grant.url);
+      expect(new Uint8Array(await object.arrayBuffer())).toEqual(transfer.ciphertexts[0]);
+
+      // Observe the live stream past the next scheduled retry.
+      const quietUntil = Date.now() + 4_250;
+      while (Date.now() < quietUntil) {
+        expect(await readSSEFrame(receiver, true)).toBe(": keepalive\n\n");
+      }
+      const receipt = await ownerFetch(`${transfer.path}/ack`, "POST");
+      expect(receipt.status).toBe(204);
+      expect(mockGlobalObjects.size).toBe(0);
+      console.info("notification_e2e", JSON.stringify({
+        scenario: "live_retry",
+        commit_to_first_observed_ms: firstSeen - commitStarted,
+        first_to_retry_observed_ms: retrySeen - firstSeen,
+        retry_count: 2,
+        notification_ack_count: 2,
+        download_grant_get_count: 1,
+        object_get_count: 1,
+        transfer_receipt_count: 1,
+      }));
+    } finally {
+      await Promise.all([receiver.cancel(), legacy.cancel()]);
+    }
+  }, 15_000);
+
+  it("offers notification acknowledgment with the live single-chunk download grant", async () => {
+    const fixture = await notificationFixture();
+    const receiver = await fixture.subscribe();
+    try {
+      const transfer = await fixture.create();
+      await readSSEFrame(receiver);
+      await transfer.commit(0);
+      const ready = availability(await readSSEFrame(receiver));
+      expect(ready.notification_id).toMatch(/^[0-9a-f]{32}$/);
+      expect(ready.download_grant?.size).toBe(transfer.ciphertexts[0].length);
+      const download = await fetch(ready.download_grant!.url);
+      expect(download.status).toBe(200);
+      expect(new Uint8Array(await download.arrayBuffer())).toEqual(transfer.ciphertexts[0]);
+      expect((await fixture.ownerFetch(`${transfer.path}/ack`, "POST")).status).toBe(204);
+      console.info("notification_e2e", JSON.stringify({
+        scenario: "live_grant",
+        download_grant_get_count: 0,
+        object_get_count: 1,
+        transfer_receipt_count: 1,
+      }));
+    } finally {
+      await receiver.cancel();
+    }
+  });
+
+  it.each(["receipt", "cancellation", "expiry"] as const)(
+    "recovers notification acknowledgment after a replay gap and stops after %s", async (end) => {
+      const fixture = await notificationFixture();
+      const firstStream = await fixture.subscribe();
+      const transfer = await fixture.create(2, end === "expiry" ? 4_000 : undefined);
+      let early: AvailabilityFrame;
+      try {
+        await readSSEFrame(firstStream);
+        await transfer.commit(1);
+        early = availability(await readSSEFrame(firstStream));
+        expect(early.notification_id).toMatch(/^[0-9a-f]{32}$/);
+        expect(early.download_grant).toBeUndefined();
+      } finally {
+        await firstStream.cancel();
+      }
+      await transfer.commit(0);
+      const disconnectedAt = Date.now();
+      // Simulate loss of the replay buffer and restart the Durable Object.
+      await runInDurableObject(fixture.stub, (_instance, state) => {
+        state.storage.sql.exec("DELETE FROM events");
+      });
+      await expect(runInDurableObject(fixture.stub, (_instance, state) => {
+        state.abort("notification_e2e_reset");
+      })).rejects.toThrow();
+
+      const receiver = await fixture.subscribe(true, early.id);
+      try {
+        const recovered = availability(await readSSEFrame(receiver));
+        const recoveredAt = Date.now();
+        expect(recovered.notification_id).toBe(early.notification_id);
+        expect(recovered.envelope?.transfer_id).toBe(transfer.envelope.transfer_id);
+        expect(recovered.available_bitmap).not.toBe(early.available_bitmap);
+        expect(recovered.id).toBeUndefined();
+        expect(recovered.download_grant).toBeUndefined();
+
+        if (end === "receipt") {
+          expect((await fixture.ownerFetch(`${transfer.path}/ack`, "POST")).status).toBe(204);
+        } else if (end === "cancellation") {
+          expect((await SELF.fetch(`${ORIGIN}${transfer.path}`, {
+            method: "DELETE", headers: fixture.senderHeaders,
+          })).status).toBe(204);
+        } else {
+          await vi.waitFor(() => expect(mockGlobalObjects.size).toBe(0), { timeout: 6_000 });
+        }
+        const activeNotifications = await runInDurableObject(
+          env.MAILBOX_DO.get(fixture.stub.id),
+          (_instance, state) => state.storage.sql.exec("SELECT notification_id FROM notifications").toArray().length
+        );
+        expect(activeNotifications).toBe(0);
+        const next = await fixture.subscribe(true, early.id);
+        try {
+          expect(await readSSEFrame(next, true)).toBe(": keepalive\n\n");
+        } finally {
+          await next.cancel();
+        }
+        expect(mockGlobalObjects.size).toBe(0);
+        console.info("notification_e2e", JSON.stringify({
+          scenario: `replay_gap_${end}`,
+          recovery_ms: recoveredAt - disconnectedAt,
+        }));
+      } finally {
+        await receiver.cancel();
+      }
+    }, 10_000
+  );
 
   it("serves /healthz with storage=s3-direct and storage_profiles without authentication", async () => {
     const resp = await SELF.fetch(`${ORIGIN}/healthz`);
