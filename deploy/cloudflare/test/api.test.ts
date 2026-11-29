@@ -255,6 +255,51 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     return { relay, ownerRequest, auth, envelope, mailbox, transfer, chunk, ciphertext, upload, create, otherToken, stub };
   }
 
+  it.each([false, true])("uses the Cloud service for auth and quota on direct COS transfers (quota denied: %s)", async (denied) => {
+    const { TEST_CLOUD_VERIFY } = env as Env & { TEST_CLOUD_VERIFY: Fetcher };
+    const cloudEnv = {
+      ...env,
+      CLOUD_VERIFY_URL: MOCK_CLOUD_VERIFY_URL,
+      CLOUD_VERIFY_SECRET: "test-cloud-secret",
+      CLOUD_VERIFY_SERVICE: TEST_CLOUD_VERIFY,
+    };
+    const publicVerify = vi.fn(async () => new Response(null, { status: 503 }));
+    cloudHandler = publicVerify;
+    const fixture = await fallbackFixture(cloudEnv, denied ? { total_ciphertext_bytes: 1024 } : undefined);
+    restoreQuotaBindings = () => runInDurableObject(fixture.stub, (instance) => {
+      const bindings = (instance as unknown as { env: Env }).env;
+      delete bindings.CLOUD_VERIFY_URL;
+      delete bindings.CLOUD_VERIFY_SECRET;
+      delete bindings.CLOUD_VERIFY_SERVICE;
+    });
+    await runInDurableObject(fixture.stub, (instance) => {
+      const bindings = (instance as unknown as { env: Env }).env;
+      bindings.CLOUD_VERIFY_URL = cloudEnv.CLOUD_VERIFY_URL;
+      bindings.CLOUD_VERIFY_SECRET = cloudEnv.CLOUD_VERIFY_SECRET;
+      bindings.CLOUD_VERIFY_SERVICE = cloudEnv.CLOUD_VERIFY_SERVICE;
+    });
+
+    const created = await fixture.create("CN");
+    if (denied) {
+      expect(created.status).toBe(429);
+      expect(created.headers.get("Retry-After")).toBe("600");
+      expect(await created.json()).toEqual({ error: "monthly_quota_exceeded" });
+    } else {
+      expect(created.status).toBe(200);
+      const grant = await created.json<{ upload_urls: Array<{ url: string }> }>();
+      expect(new URL(grant.upload_urls[0].url).origin).toBe(MOCK_CN_S3_ORIGIN);
+      expect((await fetch(grant.upload_urls[0].url, { method: "PUT", body: fixture.ciphertext })).status).toBe(200);
+      expect((await fixture.relay(`${fixture.chunk}/commit`, { method: "POST", headers: fixture.auth })).status).toBe(204);
+      const download = await fixture.ownerRequest("GET", fixture.chunk);
+      expect(download.status).toBe(200);
+      const { url } = await download.json<{ url: string }>();
+      const received = await fetch(url);
+      expect(new Uint8Array(await received.arrayBuffer())).toEqual(fixture.ciphertext);
+      expect((await fixture.ownerRequest("POST", `${fixture.transfer}/ack`)).status).toBe(204);
+    }
+    expect(publicVerify).not.toHaveBeenCalled();
+  });
+
   it.each(["US", "CN"])("stages and commits relay fallback through the persisted %s profile", async (country) => {
     const cloudEnv = { ...env, CLOUD_VERIFY_URL: MOCK_CLOUD_VERIFY_URL, CLOUD_VERIFY_SECRET: "test-cloud-secret" };
     const reservations: number[] = [];

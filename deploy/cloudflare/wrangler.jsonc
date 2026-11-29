@@ -89,6 +89,12 @@
           }
         }
       ],
+      "services": [
+        {
+          "binding": "CLOUD_VERIFY_SERVICE",
+          "service": "uc-cloud"
+        }
+      ],
       "vars": {
         "RELAY_ORIGIN": "https://relay.uniclipboard.app",
         "CLOUD_VERIFY_URL": "https://cloud.uniclipboard.app/api/relay/v2/keys/verify",
