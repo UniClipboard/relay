@@ -433,11 +433,28 @@ export default {
 
       const prefix = "/v1/relay/mailboxes/";
       const rawParts = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length).split("/") : [];
-      const isCreateTransfer = request.method === "POST" && rawParts.length === 2 && rawParts[1] === "transfers";
+      const isReservedCreate = request.method === "POST" && rawParts.length === 2 && rawParts[1] === "reserved-transfers";
+      const isCreateTransfer = request.method === "POST" && rawParts.length === 2 &&
+        (rawParts[1] === "transfers" || isReservedCreate);
       const isEventsStream = request.method === "GET" && rawParts.length === 2 && rawParts[1] === "events";
 
       const authorityManaged = isAuthorityManaged(env);
       const authority = authorityManaged ? await getAuthorityState(env, isCreateTransfer) : null;
+
+      if (isReservedCreate) {
+        if (!validMailboxId(rawParts[0])) {
+          return Response.json({ error: "invalid_path" }, { status: 400 });
+        }
+        if (authority?.mode === "paused") {
+          return Response.json(
+            { error: "quota_handoff_in_progress" },
+            { status: 503, headers: { "Retry-After": "5" } }
+          );
+        }
+        if (authority?.mode !== "relay" || authority.auth_source !== "local") {
+          return Response.json({ error: "reserved_transfers_unavailable" }, { status: 404 });
+        }
+      }
 
       const presentedKey = request.headers.get(ACCESS_KEY_HEADER);
       const authResult =
@@ -449,6 +466,9 @@ export default {
           { error: authResult.error ?? "unauthorized" },
           { status: authResult.status || 401 }
         );
+      }
+      if (isReservedCreate && (!authResult.subject || !authResult.cloudKeyHash)) {
+        return Response.json({ error: "forbidden" }, { status: 403 });
       }
 
       if (env.RATE_LIMITER && url.pathname.startsWith("/v1/relay/")) {

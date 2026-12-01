@@ -21,6 +21,7 @@ Unchanged from Hybrid Relay Contract 0035 (`vectors/hybrid-relay-v1.json`):
 | Method & Path | Auth | Description |
 |---|---|---|
 | `GET /healthz` | None | Returns `{"status":"ok","service":"hyper-relay","storage":"s3-direct"}` |
+| `POST /v1/relay/mailboxes/{mailbox_id}/reserved-transfers` | `Bearer <token>` and a projected `X-Unic-Relay-Key` | Create a [single-chunk transfer with releasable quota](#releasable-quota-cloudflare-worker). |
 | `PUT /v1/relay/mailboxes/{mailbox_id}/senders/{token_hash}` | Owner Auth | Register/update sender delivery token hash and optional `max_bytes` (`204`) |
 | `DELETE /v1/relay/mailboxes/{mailbox_id}/senders/{token_hash}` | Owner Auth | Revoke sender delivery token hash (`204`) |
 | `POST /v1/relay/mailboxes/{mailbox_id}/transfers` | `Bearer <token>` | Create transfer (unified for 1-chunk and multi-chunk transfers). Accepts either `Envelope` JSON (`upload_mode: "presigned"`, inline `upload_urls` for up to 16 chunks) or `application/vnd.unic.relay-inline-v1` (`EncodeSingleFrame`: `u32_be(len(env_json)) || env_json || ct0` for single-chunk `<= 64 KiB` ciphertext). When the mailbox has >= 1 live `inline=1` SSE subscriber and 0 legacy subscribers, and `inline_chunks` stays within the fixed `1 MiB` mailbox budget, the Cloudflare Worker stores `ct0` transiently in `inline_chunks`, pushes `inline_chunk_b64` on live SSE, and returns `upload_mode: "inline"` with zero S3 calls; otherwise it downgrades in the same RTT to `upload_mode: "presigned"`. |
@@ -33,6 +34,47 @@ Unchanged from Hybrid Relay Contract 0035 (`vectors/hybrid-relay-v1.json`):
 | `GET /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}` | Owner Auth | Issue a short-lived SigV4 presigned `GET` URL (`{method: "GET", url, expires_at_ms, size}`), or for an inline transfer chunk `0` when `Accept: application/octet-stream` is explicitly requested, return `200 application/octet-stream` (`Cache-Control: no-store`) directly from `inline_chunks` (`406 not_acceptable` if `application/octet-stream` is omitted). |
 | `POST /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/ack` | Owner Auth | Mark transfer consumed and immediately clean up chunk objects in S3/COS/R2 (`204`); pure-inline transfers delete `inline_chunks` with zero S3 `DeleteObject` calls. |
 | `DELETE /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}` | Owner Auth or `Bearer <token>` | Cancel/abort transfer and immediately clean up chunk objects (`204`); pure-inline transfers delete `inline_chunks` with zero S3 `DeleteObject` calls. |
+
+## Releasable Quota (Cloudflare Worker)
+
+Use `reserved-transfers` for Phase 1 bounded P2P and Relay hedging. Send the
+existing signed envelope as `application/json`. It must declare one chunk,
+at most 2 MiB of plaintext plus its 16-byte GCM tag, and a future absolute
+`expires_ms` within the configured maximum transfer lifetime. Existing
+credential, sender, mailbox and transfer limits still apply. The response uses
+the ordinary presigned create schema, with an upload URL for chunk zero. The
+PUT grant signs the exact ciphertext `Content-Length`. Use the existing
+`/transfers/{transfer_id}` routes for grant refresh, fallback PUT, commit,
+download, ACK and DELETE.
+
+The Worker requires a projected account credential and active local quota
+authority. Unsupported or Cloud-authoritative Workers return `404`. Paused
+authority returns `503 quota_handoff_in_progress` with `Retry-After: 5`.
+An accepted create immediately reduces the available Relay balance by the
+full ciphertext size. A staged PUT does not count as billable use. The
+mailbox records billable use when it publishes the committed ciphertext.
+DELETE, ACK or expiry release a hold if they win before commit. After
+commit, these operations retain the debit. If the account ledger is
+unavailable after the mailbox records a terminal decision, DELETE or ACK may
+return `503 quota_unavailable`. Retry the same request. The mailbox retries
+the recorded decision in the background.
+
+The Worker removes staged and committed objects on a terminal decision. It
+also schedules a second cleanup of the staging key after the transfer
+deadline, with a one-minute grace period for outstanding PUTs. Use the
+bucket lifecycle rule for abandoned writes that outlast this grace period.
+
+A successful same-envelope create retry by the same account and sender can
+return the same transfer with refreshed grants while the transfer is active.
+A conflicting retry, a change of create endpoint, or a replay of a retained
+terminal transfer returns `409`. An expired envelope is rejected. The
+legacy create endpoint continues to debit managed quota at create time.
+
+The account ledger checks current-month used bytes plus holds from that
+month. Cloud usage shows settled debits and can lag the Relay balance.
+Only a positive final charge is sent to Cloud. It uses the original
+reservation ID and billing month. Authority rollback remains paused until
+outstanding holds resolve and final debits settle.
 
 ## Official Relay Upload Fallback
 

@@ -134,6 +134,14 @@ single-owner quota authority handoff:
 - `QUOTA_SETTLE_DELAY_MS` *(optional, default `1000`)*: Initial delay in
   milliseconds before `ACCOUNT_DO` runs its background settlement alarm.
 
+The local-authority Worker also supports
+[releasable reservations](../../docs/hyper-api-v2.md#releasable-quota-cloudflare-worker).
+These holds count against Relay admission until commit, cancellation,
+consumption, or expiry. Cloud receives only final debits. Authority rollback
+returns `409 drain_incomplete` while holds or unsettled debits remain. Keep
+the updated Worker running until these holds and the mailbox recovery work
+have drained before rolling back the Worker binary.
+
 ### Geo-Routed Dual S3 Storage (`global` R2 + `cn` COS)
 
 Requests from China (`request.cf.country === "CN"`) automatically route newly created transfers to the `"cn"` S3 profile when configured; all other requests route to `"global"`. Each transfer persists its `storage_profile` in Durable Object SQLite so chunk commits, cross-region downloads, ACK cleanup, and expired alarm sweeps always operate against the exact bucket where the transfer was created.
