@@ -23,6 +23,7 @@ const MOCK_CN_S3_ORIGIN = "https://unic-cn-bucket.mock-cos-cn.example";
 const MOCK_CLOUD_VERIFY_URL = "https://mock-cloud.example/api/relay/v2/keys/verify";
 const PROJECTION_SECRET = "test-projection-secret-0123456789";
 const CLOUD_VERIFY_SECRET = "test-cloud-verify-secret-0123456789";
+const PRE_CANCEL = { "X-Unic-Relay-Reservation-Cancel": "1" };
 
 function utcMonthStartMs(nowMs: number): number {
   const d = new Date(nowMs);
@@ -435,18 +436,23 @@ describe("Official Relay Local Projection, Authority Handoff & Atomic Quota E2E"
       };
       const ownerReq = async (method: string, route: string) =>
         call(route, { method, headers: await signOwnerHeaders(owner, method, path + route) });
-      const sendRequest = (method: string, route: string, body?: string | Uint8Array, key?: string, bindings?: Env) =>
+      const sendRequest = (
+        method: string, route: string, body?: string | Uint8Array, key?: string, bindings?: Env,
+        extraHeaders?: Record<string, string>, senderToken = token
+      ) =>
         call(route, {
           method,
           headers: {
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${senderToken}`,
             "Content-Type": body instanceof Uint8Array ? "application/octet-stream" : "application/json",
+            ...extraHeaders,
           },
           body,
         }, key, bindings);
       const create = (payload: ReturnType<typeof makeEnvelope>, route = "/reserved-transfers", key?: string, bindings?: Env) =>
         sendRequest("POST", route, JSON.stringify(payload), key, bindings);
-      const register = async () => expect((await ownerReq("PUT", `/senders/${await tokenHashHex(token)}`)).status).toBe(204);
+      const register = async (senderToken = token) =>
+        expect((await ownerReq("PUT", `/senders/${await tokenHashHex(senderToken)}`)).status).toBe(204);
       const transfers = async () => {
         const listed = await ownerReq("GET", "/transfers");
         expect(listed.status).toBe(200);
@@ -479,6 +485,87 @@ describe("Official Relay Local Projection, Authority Handoff & Atomic Quota E2E"
     expect(new URL(grant.url).searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;host");
     return grant.url;
   }
+
+  it("0042 fences a reserved create that reaches the Worker after an authenticated pre-cancel", async () => {
+    const f = await reservedQuotaFixture(1);
+    await f.activate();
+    const mb = await f.createMailbox();
+    await mb.register();
+    const envelope = makeEnvelope();
+    const path = `/transfers/${envelope.transfer_id}`;
+    const cancel = (other?: string) => mb.sendRequest("DELETE", path, undefined, undefined, undefined, PRE_CANCEL, other);
+    const firstCancel = await cancel();
+    const create = await mb.create(envelope);
+    const entries = (await f.accountState()).entries;
+    expect({
+      cancel: firstCancel.status, create: create.status,
+      heldBytes: entries.filter((entry) => entry.status === "held").reduce((sum, entry) => sum + entry.bytes, 0),
+    }).toEqual({ cancel: 202, create: 409, heldBytes: 0 });
+    expect(firstCancel.headers.get("X-Unic-Relay-Reservation-Cancel")).toBe("1");
+    expect(await create.json()).toEqual({ error: "reservation_cancelled" });
+    expect((await mb.transfers()).length).toBe(0);
+    await expect(runInDurableObject(mb.stub, (_i, state) => state.abort("fixture restart"))).rejects.toThrow();
+    expect((await cancel()).status).toBe(202);
+    expect((await mb.create(envelope)).status).toBe(409);
+
+    const other = `dt_fixture_other_${crypto.randomUUID()}`;
+    await mb.register(other);
+    await reservedGrant(await mb.sendRequest("POST", "/reserved-transfers", JSON.stringify(envelope),
+      undefined, undefined, undefined, other));
+    expect((await cancel()).status).toBe(403);
+    expect((await f.accountState()).entries.map(({ status }) => status)).toEqual(["held"]);
+    const actual = await cancel(other);
+    expect(actual.status).toBe(204);
+    expect(actual.headers.get("X-Unic-Relay-Reservation-Cancel")).toBe("1");
+    expect((await cancel(other)).status).toBe(204);
+    expect((await f.accountState()).entries.map(({ status }) => status)).toEqual(["released"]);
+    expect((await mb.transfers()).length).toBe(0);
+    expect(f.remote.size).toBe(0);
+  });
+
+  it("0042 expires and bounds pre-cancel records while retaining legacy DELETE and create behavior", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const f = await reservedQuotaFixture(2);
+    await f.activate();
+    const mb = await f.createMailbox();
+    await mb.register();
+    const sender = `dt_unregistered_${crypto.randomUUID()}`;
+    const legacy = makeEnvelope();
+    const path = (id: string) => `/transfers/${id}`;
+    const cancel = (id: string, senderToken?: string, accessKey?: string) =>
+      mb.sendRequest("DELETE", path(id), undefined, accessKey, undefined, PRE_CANCEL, senderToken);
+    expect((await cancel(legacy.transfer_id, sender)).status).toBe(403);
+    expect((await cancel(legacy.transfer_id, undefined, f.staticKey)).status).toBe(403);
+    expect((await mb.sendRequest("DELETE", path(legacy.transfer_id))).status).toBe(204);
+    expect((await cancel(legacy.transfer_id)).status).toBe(202);
+    expect((await mb.create(legacy, "/transfers")).status).toBe(200);
+    expect((await cancel(legacy.transfer_id)).status).toBe(409);
+    expect((await mb.sendRequest("DELETE", path(legacy.transfer_id))).status).toBe(204);
+    expect((await f.accountState()).used_bytes).toBe(f.bytes);
+    const ordinary = makeEnvelope();
+    expect((await mb.sendRequest("DELETE", path(ordinary.transfer_id))).status).toBe(204);
+    await reservedGrant(await mb.create(ordinary));
+    expect((await cancel(ordinary.transfer_id)).status).toBe(204);
+
+    const first = makeEnvelope();
+    expect((await cancel(first.transfer_id)).status).toBe(202);
+    for (let i = 0; i < 126; i++) {
+      expect((await cancel(makeEnvelope().transfer_id)).status).toBe(202);
+    }
+    expect((await cancel(makeEnvelope().transfer_id)).status).toBe(429);
+    const markerCount = () => runInDurableObject(mb.stub, (_i, state) =>
+      state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM reserved_cancellations").one().n
+    );
+    expect(await markerCount()).toBe(128);
+    now += 1_799_000;
+    expect((await cancel(first.transfer_id)).status).toBe(202);
+    now += 2_000;
+    expect(await runDurableObjectAlarm(mb.stub)).toBe(true);
+    expect(await markerCount()).toBe(0);
+    await reservedGrant(await mb.create(makeEnvelope({ transfer_id: first.transfer_id })));
+    expect((await cancel(first.transfer_id)).status).toBe(204);
+  });
 
   it("0042 holds shared balance, releases staged bytes, and bills only a committed single chunk", async () => {
     const f = await reservedQuotaFixture(1);

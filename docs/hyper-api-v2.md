@@ -59,6 +59,24 @@ unavailable after the mailbox records a terminal decision, DELETE or ACK may
 return `503 quota_unavailable`. Retry the same request. The mailbox retries
 the recorded decision in the background.
 
+For a detached sender cancellation, use the existing DELETE route with
+`X-Unic-Relay-Reservation-Cancel: 1`. Authenticate with a projected Relay
+credential and the registered delivery token. The Worker echoes the header on
+successful explicit cancellation:
+
+- `202` records a cancellation for an unknown reservation. No quota has
+  been released. A later reserved create with the same mailbox, sender, and
+  transfer ID returns `409 reservation_cancelled`.
+- `204` confirms an existing reservation has reached its terminal accounting
+  outcome. Its committed bytes remain charged. The ordinary DELETE route
+  remains idempotent for unknown IDs and does not record a pre-cancel.
+
+A repeated pre-cancel returns `202` without extending its lifetime. The
+record expires after the maximum transfer lifetime and applies only to that
+sender. The Worker limits live records to 128 per sender and 4,096 per
+mailbox. A new pre-cancel at the limit returns `429 reservation_cancel_limit`.
+An explicit reservation cancellation leaves legacy transfers untouched.
+
 The Worker removes staged and committed objects on a terminal decision. It
 also schedules a second cleanup of the staging key after the transfer
 deadline, with a one-minute grace period for outstanding PUTs. Use the

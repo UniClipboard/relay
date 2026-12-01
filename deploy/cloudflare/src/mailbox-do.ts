@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { DurableObject } from "cloudflare:workers";
-import { isPubKeyAllowed, parseAllowedPubKeys, reserveCloudTransfer } from "./auth";
+import { isPubKeyAllowed, parseAllowedPubKeys, RESERVATION_CANCEL_HEADER, reserveCloudTransfer } from "./auth";
 import {
   base64UrlDecode,
   base64UrlEncode,
@@ -64,6 +64,8 @@ const MAX_INLINE_CIPHERTEXT_BYTES = 64 * 1024;
 const MAX_MAILBOX_INLINE_BYTES = 1024 * 1024;
 const RESERVED_QUOTA_RETRY_MS = 1_000;
 const MAX_RESERVED_QUOTA_RETRY_MS = 60_000;
+const MAX_PRE_CANCELS_PER_SENDER = 128;
+const MAX_PRE_CANCELS_PER_MAILBOX = 4096;
 const INLINE_CONTENT_TYPE = "application/vnd.unic.relay-inline-v1";
 const INLINE_CAP_HEADER = "X-Unic-Relay-Inline-Max-Bytes";
 const INLINE_SUB_HEADER = "X-Unic-Relay-Subscription-ID";
@@ -271,6 +273,13 @@ export class MailboxDurableObject extends DurableObject<Env> {
         next_attempt_ms INTEGER,
         retry_delay_ms INTEGER NOT NULL DEFAULT ${RESERVED_QUOTA_RETRY_MS}
       );
+      CREATE TABLE IF NOT EXISTS reserved_cancellations (
+        sender_hash TEXT NOT NULL,
+        transfer_id TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (sender_hash, transfer_id)
+      );
+      CREATE INDEX IF NOT EXISTS reserved_cancellation_expiry ON reserved_cancellations (expires_at_ms);
     `);
 
     const cols = this.ctx.storage.sql
@@ -474,6 +483,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
        FROM reserved_transfers`
     ).one().m;
     if (reservedDue !== null) candidates.push(reservedDue);
+    const preCancelDue = this.ctx.storage.sql.exec<{ m: number | null }>(
+      "SELECT MIN(expires_at_ms) AS m FROM reserved_cancellations"
+    ).one().m;
+    if (preCancelDue !== null) candidates.push(preCancelDue);
     if (this.notificationSubscribers.size > 0) {
       const { m } = this.ctx.storage.sql.exec<{ m: number | null }>(
         `SELECT MIN(n.next_attempt_ms) AS m FROM notifications n
@@ -501,6 +514,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       "DELETE FROM reserved_transfers WHERE terminal = 1 AND next_attempt_ms IS NULL AND retain_until_ms <= ?",
       nowMs
     );
+    this.ctx.storage.sql.exec("DELETE FROM reserved_cancellations WHERE expires_at_ms <= ?", nowMs);
   }
 
   private sweepExpired(mailboxId: string | null, nowMs: number): Promise<void> {
@@ -1531,6 +1545,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
     }
 
     const id = envelope.transfer_id;
+    if (this.hasReservationCancellation(sender.token_hash, id, nowMs)) {
+      return jsonErr(409, "reservation_cancelled");
+    }
     const existing = this.getTransfer(id);
     let reserved = this.getReservedTransfer(id);
     const newIntent = reserved === undefined;
@@ -2068,6 +2085,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
   }
 
   private async handleDeleteTransfer(request: Request, mailboxId: string, transferId: string): Promise<Response> {
+    const reservationCancel = request.headers.get(RESERVATION_CANCEL_HEADER) === "1";
     const tok = this.bearerToken(request);
     let senderHash: string | undefined;
     if (tok) {
@@ -2075,6 +2093,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       if (!sender) return jsonErr(403, "forbidden");
       senderHash = sender.token_hash;
     } else {
+      if (reservationCancel) return jsonErr(401, "unauthorized");
       const authErr = await this.verifyOwner(request, mailboxId, new Uint8Array(0));
       if (authErr) return authErr;
     }
@@ -2083,6 +2102,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const reserved = this.getReservedTransfer(transferId);
     if (senderHash && ((transfer && transfer.sender_hash !== senderHash) ||
         (reserved && reserved.sender_hash !== senderHash))) return jsonErr(403, "forbidden");
+    if (reservationCancel && senderHash && !reserved) {
+      if (transfer) return jsonErr(409, "not_reserved_transfer");
+      return this.recordReservationCancellation(senderHash, transferId);
+    }
     let finished = true;
     if (transfer) {
       finished = await this.deleteStoredTransfer(mailboxId, transfer, reserved);
@@ -2090,7 +2113,35 @@ export class MailboxDurableObject extends DurableObject<Env> {
       finished = await this.cancelReservedIntent(reserved, Date.now());
     }
     if (transfer || reserved) await this.scheduleNextAlarm();
-    return finished ? new Response(null, { status: 204 }) : jsonErr(503, "quota_unavailable");
+    const headers = reservationCancel ? { [RESERVATION_CANCEL_HEADER]: "1" } : undefined;
+    return finished ? new Response(null, { status: 204, headers }) : jsonErr(503, "quota_unavailable");
+  }
+
+  private hasReservationCancellation(senderHash: string, transferId: string, nowMs: number): boolean {
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM reserved_cancellations WHERE sender_hash = ? AND transfer_id = ? AND expires_at_ms > ?",
+      senderHash, transferId, nowMs
+    ).toArray().length > 0;
+  }
+
+  private async recordReservationCancellation(senderHash: string, transferId: string): Promise<Response> {
+    const nowMs = Date.now();
+    this.ctx.storage.sql.exec("DELETE FROM reserved_cancellations WHERE expires_at_ms <= ?", nowMs);
+    if (!this.hasReservationCancellation(senderHash, transferId, nowMs)) {
+      const { total, sender } = this.ctx.storage.sql.exec<{ total: number; sender: number }>(
+        "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE sender_hash = ?) AS sender FROM reserved_cancellations",
+        senderHash
+      ).one();
+      if (sender >= MAX_PRE_CANCELS_PER_SENDER || total >= MAX_PRE_CANCELS_PER_MAILBOX) {
+        return jsonErr(429, "reservation_cancel_limit");
+      }
+      this.ctx.storage.sql.exec(
+        "INSERT INTO reserved_cancellations VALUES (?, ?, ?)",
+        senderHash, transferId, nowMs + this.maxTtlMs
+      );
+      await this.scheduleNextAlarm();
+    }
+    return new Response(null, { status: 202, headers: { [RESERVATION_CANCEL_HEADER]: "1" } });
   }
 
   private async handleDeleteSubscription(request: Request, mailboxId: string): Promise<Response> {

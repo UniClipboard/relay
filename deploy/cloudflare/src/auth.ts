@@ -13,6 +13,7 @@ import { base64UrlDecode, base64UrlEncode, bytesToHex, sha256, timingSafeEqualBy
 import { timeRelayStep } from "./latency";
 
 export const ACCESS_KEY_HEADER = "X-Unic-Relay-Key";
+export const RESERVATION_CANCEL_HEADER = "X-Unic-Relay-Reservation-Cancel";
 
 const DEFAULT_CLOUD_VERIFY_CACHE_TTL_SEC = 60;
 const NEGATIVE_CLOUD_VERIFY_CACHE_TTL_SEC = 10;
