@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { DurableObject } from "cloudflare:workers";
-import { isPubKeyAllowed, parseAllowedPubKeys, reserveCloudTransfer } from "./auth";
+import { isPubKeyAllowed, parseAllowedPubKeys, RESERVATION_CANCEL_HEADER, reserveCloudTransfer } from "./auth";
 import {
   base64UrlDecode,
   base64UrlEncode,
@@ -32,6 +32,7 @@ import {
   VERSION,
 } from "./crypto";
 import { timeRelayStep } from "./latency";
+import type { ReserveQuotaResult } from "./quota-do";
 import {
   hasS3Profile,
   loadS3ConfigForProfile,
@@ -56,10 +57,15 @@ const OFFICIAL_RELAY_ORIGIN = "https://relay.uniclipboard.app";
 const FALLBACK_UPLOAD_BUDGET = 4 * (MAX_CHUNK_SIZE + GCM_TAG_SIZE);
 const FALLBACK_CLEANUP_RETRY_MS = 60_000;
 const FALLBACK_CLEANUP_WINDOW_MS = 24 * 60 * 60 * 1_000;
+const RESERVED_UPLOAD_CLEANUP_GRACE_MS = 60_000;
 const NOTIFICATION_RETRY_MS = 1_000;
 const MAX_NOTIFICATION_RETRY_MS = 30_000;
 const MAX_INLINE_CIPHERTEXT_BYTES = 64 * 1024;
 const MAX_MAILBOX_INLINE_BYTES = 1024 * 1024;
+const RESERVED_QUOTA_RETRY_MS = 1_000;
+const MAX_RESERVED_QUOTA_RETRY_MS = 60_000;
+const MAX_PRE_CANCELS_PER_SENDER = 128;
+const MAX_PRE_CANCELS_PER_MAILBOX = 4096;
 const INLINE_CONTENT_TYPE = "application/vnd.unic.relay-inline-v1";
 const INLINE_CAP_HEADER = "X-Unic-Relay-Inline-Max-Bytes";
 const INLINE_SUB_HEADER = "X-Unic-Relay-Subscription-ID";
@@ -97,6 +103,23 @@ type InlineChunkMeta = { size: number; inline: true };
 type ChunkSizes = Record<string, number | CommittedChunk | FallbackChunk | InlineChunkMeta>;
 type FallbackCleanupRow = { object_key: string; storage_profile: string; deadline_ms: number };
 type DownloadGrant = PresignedURL & { size: number };
+
+type ReservedTransfer = {
+  transfer_id: string;
+  reservation_id: string;
+  subject: string;
+  sender_hash: string;
+  payload_hash: string;
+  bytes: number;
+  expires_at_ms: number;
+  retain_until_ms: number;
+  month_start_ms: number | null;
+  upload_key: string | null;
+  committed_bytes: number | null;
+  terminal: number;
+  next_attempt_ms: number | null;
+  retry_delay_ms: number;
+};
 
 function isInlineChunkMeta(chunk: ChunkSizes[string] | undefined): chunk is InlineChunkMeta {
   return Boolean(chunk && typeof chunk !== "number" && "inline" in chunk && chunk.inline === true);
@@ -234,6 +257,29 @@ export class MailboxDurableObject extends DurableObject<Env> {
         transfer_id TEXT PRIMARY KEY REFERENCES transfers_v2 (transfer_id) ON DELETE CASCADE,
         ciphertext BLOB NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS reserved_transfers (
+        transfer_id TEXT PRIMARY KEY,
+        reservation_id TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        sender_hash TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        retain_until_ms INTEGER NOT NULL,
+        month_start_ms INTEGER,
+        upload_key TEXT,
+        committed_bytes INTEGER,
+        terminal INTEGER NOT NULL DEFAULT 0,
+        next_attempt_ms INTEGER,
+        retry_delay_ms INTEGER NOT NULL DEFAULT ${RESERVED_QUOTA_RETRY_MS}
+      );
+      CREATE TABLE IF NOT EXISTS reserved_cancellations (
+        sender_hash TEXT NOT NULL,
+        transfer_id TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (sender_hash, transfer_id)
+      );
+      CREATE INDEX IF NOT EXISTS reserved_cancellation_expiry ON reserved_cancellations (expires_at_ms);
     `);
 
     const cols = this.ctx.storage.sql
@@ -276,14 +322,19 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
   private async deleteStoredTransfer(
     mailboxId: string | null,
-    transfer: TransferRow
-  ): Promise<void> {
+    transfer: TransferRow,
+    reserved = this.getReservedTransfer(transfer.transfer_id)
+  ): Promise<boolean> {
     const id = transfer.transfer_id;
     const operations = this.chunkOperations.get(id);
     this.deletingTransfers.add(id);
     this.chunkOperations.delete(id);
     try {
-      const pureInline = isPureInlineTransfer(transfer);
+      const profile = parseStorageProfile(transfer.storage_profile);
+      const s3 = !reserved || hasS3Profile(this.env, profile) ? this.getS3ClientForProfile(profile) : null;
+      const reservedUploadKey = reserved?.upload_key;
+      const nowMs = Date.now();
+      const storedKeys = reserved ? this.storedObjectKeys(transfer) : [];
       this.ctx.storage.transactionSync(() => {
         this.ctx.storage.sql.exec("DELETE FROM inline_chunks WHERE transfer_id = ?", id);
         this.ctx.storage.sql.exec("DELETE FROM transfers_v2 WHERE transfer_id = ?", id);
@@ -292,13 +343,33 @@ export class MailboxDurableObject extends DurableObject<Env> {
           "UPDATE transfer_reservations SET status = 'released' WHERE transfer_id = ? AND status = 'committed'",
           id
         );
+        if (reserved) {
+          this.terminateReservedTransfer(reserved, nowMs);
+          for (const key of storedKeys) {
+            this.queueObjectCleanup(key, profile, nowMs, nowMs);
+          }
+          if (reservedUploadKey) {
+            // A grant already in the client's hands can still write after DELETE.
+            const cleanupAt = Math.max(nowMs, transfer.expires_at_ms + RESERVED_UPLOAD_CLEANUP_GRACE_MS);
+            this.queueObjectCleanup(reservedUploadKey, profile, cleanupAt, cleanupAt);
+          }
+        }
       });
+      const finishing = reserved ? this.flushReservedQuota(id) : Promise.resolve(true);
+      if (reserved) await this.scheduleNextAlarm();
       // Removing the operation map prevents new mutations by in-flight handlers.
       if (operations) await Promise.allSettled(operations.values());
-      if (!pureInline) {
-        const s3 = this.getS3ClientForProfile(parseStorageProfile(transfer.storage_profile));
-        if (mailboxId && s3) await this.deleteTransferObjects(s3, mailboxId, transfer);
+      if (reserved) {
+        await Promise.all([
+          ...storedKeys.map((key) => s3?.deleteObject(key).then(
+            () => this.clearFallbackCleanup(key), () => undefined
+          )),
+          reservedUploadKey && s3 ? s3.deleteObject(reservedUploadKey).catch(() => undefined) : null,
+        ]);
+      } else if (!isPureInlineTransfer(transfer) && mailboxId && s3) {
+        await this.deleteTransferObjects(s3, mailboxId, transfer);
       }
+      return await finishing;
     } finally {
       this.deletingTransfers.delete(id);
     }
@@ -404,6 +475,18 @@ export class MailboxDurableObject extends DurableObject<Env> {
       )
       .one().m;
     if (reservationExpiry !== null) candidates.push(reservationExpiry);
+    const reservedDue = this.ctx.storage.sql.exec<{ m: number | null }>(
+      `SELECT MIN(CASE
+         WHEN next_attempt_ms IS NOT NULL THEN next_attempt_ms
+         WHEN terminal = 1 THEN retain_until_ms
+         ELSE expires_at_ms END) AS m
+       FROM reserved_transfers`
+    ).one().m;
+    if (reservedDue !== null) candidates.push(reservedDue);
+    const preCancelDue = this.ctx.storage.sql.exec<{ m: number | null }>(
+      "SELECT MIN(expires_at_ms) AS m FROM reserved_cancellations"
+    ).one().m;
+    if (preCancelDue !== null) candidates.push(preCancelDue);
     if (this.notificationSubscribers.size > 0) {
       const { m } = this.ctx.storage.sql.exec<{ m: number | null }>(
         `SELECT MIN(n.next_attempt_ms) AS m FROM notifications n
@@ -427,6 +510,11 @@ export class MailboxDurableObject extends DurableObject<Env> {
       nowMs,
       nowMs - this.maxTtlMs
     );
+    this.ctx.storage.sql.exec(
+      "DELETE FROM reserved_transfers WHERE terminal = 1 AND next_attempt_ms IS NULL AND retain_until_ms <= ?",
+      nowMs
+    );
+    this.ctx.storage.sql.exec("DELETE FROM reserved_cancellations WHERE expires_at_ms <= ?", nowMs);
   }
 
   private sweepExpired(mailboxId: string | null, nowMs: number): Promise<void> {
@@ -439,9 +527,17 @@ export class MailboxDurableObject extends DurableObject<Env> {
       )
       .toArray();
 
-    if (expiredTransfers.length === 0) return Promise.resolve();
     const mbId = mailboxId ?? this.getMailboxId();
-    const cleanup = Promise.all(expiredTransfers.map((tr) => this.deleteStoredTransfer(mbId, tr))).then(() => undefined);
+    const expiredIntents = this.ctx.storage.sql.exec<ReservedTransfer>(
+      `SELECT * FROM reserved_transfers r WHERE terminal = 0 AND expires_at_ms <= ?
+       AND NOT EXISTS (SELECT 1 FROM transfers_v2 t WHERE t.transfer_id = r.transfer_id)`,
+      nowMs
+    ).toArray();
+    if (expiredTransfers.length === 0 && expiredIntents.length === 0) return Promise.resolve();
+    const cleanup = Promise.all([
+      ...expiredTransfers.map((tr) => this.deleteStoredTransfer(mbId, tr)),
+      ...expiredIntents.map((r) => this.cancelReservedIntent(r, nowMs)),
+    ]).then(() => undefined);
     this.ctx.waitUntil(cleanup);
     return cleanup;
   }
@@ -450,18 +546,30 @@ export class MailboxDurableObject extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM fallback_cleanup WHERE object_key = ?", key);
   }
 
+  private queueObjectCleanup(key: string, profile: StorageProfile, due: number, deadline: number): void {
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO fallback_cleanup VALUES (?, ?, ?, ?)", key, profile, due, deadline
+    );
+  }
+
   private async reconcileFallbackCleanup(nowMs: number): Promise<void> {
     const due = this.ctx.storage.sql.exec<FallbackCleanupRow>(
       `SELECT object_key, storage_profile, deadline_ms FROM fallback_cleanup
        WHERE next_attempt_ms <= ? ORDER BY next_attempt_ms LIMIT 32`,
       nowMs
     ).toArray();
+    if (due.length === 0) return;
+    this.ctx.storage.transactionSync(() => {
+      for (const { object_key } of due) {
+        this.ctx.storage.sql.exec(
+          "UPDATE fallback_cleanup SET next_attempt_ms = ? WHERE object_key = ?",
+          nowMs + FALLBACK_CLEANUP_RETRY_MS,
+          object_key
+        );
+      }
+    });
+    await this.scheduleNextAlarm();
     await Promise.all(due.map(async ({ object_key: key, storage_profile, deadline_ms }) => {
-      this.ctx.storage.sql.exec(
-        "UPDATE fallback_cleanup SET next_attempt_ms = ? WHERE object_key = ?",
-        nowMs + FALLBACK_CLEANUP_RETRY_MS,
-        key
-      );
       if (this.fallbackWrites.has(key)) return;
       const profile = parseStorageProfile(storage_profile);
       const s3 = hasS3Profile(this.env, profile) ? this.getS3ClientForProfile(profile) : null;
@@ -483,6 +591,59 @@ export class MailboxDurableObject extends DurableObject<Env> {
       .toArray()[0];
   }
 
+  private getReservedTransfer(id: string): ReservedTransfer | undefined {
+    return this.ctx.storage.sql.exec<ReservedTransfer>(
+      "SELECT * FROM reserved_transfers WHERE transfer_id = ?", id
+    ).toArray()[0];
+  }
+
+  private terminateReservedTransfer(reserved: ReservedTransfer, nowMs: number): void {
+    // A commit and a terminal operation decide in the same mailbox SQLite database.
+    this.ctx.storage.sql.exec(
+      `UPDATE reserved_transfers SET terminal = 1,
+         next_attempt_ms = CASE WHEN committed_bytes IS NULL THEN ? ELSE next_attempt_ms END,
+         committed_bytes = COALESCE(committed_bytes, 0)
+       WHERE transfer_id = ? AND terminal = 0`,
+      nowMs, reserved.transfer_id
+    );
+  }
+
+  private async cancelReservedIntent(reserved: ReservedTransfer, nowMs: number): Promise<boolean> {
+    this.terminateReservedTransfer(reserved, nowMs);
+    return this.flushReservedQuota(reserved.transfer_id);
+  }
+
+  private async flushReservedQuota(id: string): Promise<boolean> {
+    const reserved = this.getReservedTransfer(id);
+    if (!reserved || reserved.next_attempt_ms === null || reserved.committed_bytes === null) return true;
+    const ns = this.env.ACCOUNT_DO;
+    this.ctx.storage.sql.exec(
+      "UPDATE reserved_transfers SET next_attempt_ms = ?, retry_delay_ms = ? WHERE transfer_id = ?",
+      Date.now() + reserved.retry_delay_ms,
+      Math.min(reserved.retry_delay_ms * 2, MAX_RESERVED_QUOTA_RETRY_MS), id
+    );
+    try {
+      // Arm recovery before crossing the Durable Object boundary.
+      await this.scheduleNextAlarm();
+      const done = await ns?.get(ns.idFromName(reserved.subject)).finishReservedQuota({
+        reservation_id: reserved.reservation_id,
+        subject: reserved.subject,
+        bytes: reserved.bytes,
+        committed_bytes: reserved.committed_bytes,
+        month_start_ms: reserved.month_start_ms,
+        expires_at_ms: reserved.expires_at_ms,
+      });
+      if (!done) return false;
+      this.ctx.storage.sql.exec(
+        "UPDATE reserved_transfers SET next_attempt_ms = NULL WHERE transfer_id = ? AND reservation_id = ?",
+        id, reserved.reservation_id
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private getCurrentTransfer(previous: TransferRow): TransferRow | undefined {
     const current = this.getTransfer(previous.transfer_id);
     if (!current ||
@@ -502,16 +663,28 @@ export class MailboxDurableObject extends DurableObject<Env> {
     );
   }
 
-  private async deleteTransferObjects(s3: S3Client, mailboxId: string, tr: TransferRow): Promise<void> {
-    const keys = Object.values(readChunkSizes(tr)).flatMap((chunk) =>
-      typeof chunk !== "number" && "key" in chunk ? [chunk.key] : []
-    );
-    await s3.deleteTransfer(mailboxId, tr.transfer_id, tr.total_chunks, keys);
+  private activeTransferCount(): number {
+    return this.ctx.storage.sql.exec<{ c: number }>(
+      `SELECT (SELECT COUNT(*) FROM transfers_v2) +
+         (SELECT COUNT(*) FROM reserved_transfers WHERE terminal = 0 AND month_start_ms IS NULL) AS c`
+    ).one().c;
   }
 
-  private async snapshotChunk(s3: S3Client, uploadKey: string, meta: ObjectMeta): Promise<CommittedChunk> {
+  private storedObjectKeys(tr: TransferRow): string[] {
+    return Object.values(readChunkSizes(tr)).flatMap((chunk) =>
+      typeof chunk !== "number" && "key" in chunk ? [chunk.key] : []
+    );
+  }
+
+  private async deleteTransferObjects(s3: S3Client, mailboxId: string, tr: TransferRow): Promise<void> {
+    await s3.deleteTransfer(mailboxId, tr.transfer_id, tr.total_chunks, this.storedObjectKeys(tr));
+  }
+
+  private async snapshotChunk(
+    s3: S3Client, uploadKey: string, meta: ObjectMeta,
+    key = `${uploadKey}/committed/${crypto.randomUUID()}`
+  ): Promise<CommittedChunk> {
     // No upload grant can write this key, including grants issued before the commit.
-    const key = `${uploadKey}/committed/${crypto.randomUUID()}`;
     try {
       await timeRelayStep("storage_snapshot_copy", () => s3.copyObject(uploadKey, key, meta.etag));
       const snapshot = await timeRelayStep("storage_snapshot_head", () => s3.headObject(key));
@@ -559,8 +732,16 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }
     }
     const expiredCleanup = this.sweepExpired(this.getMailboxId(), nowMs);
-    await this.reconcileFallbackCleanup(nowMs);
-    await Promise.all([expiredCleanup, this.scheduleNextAlarm()]);
+    const dueQuota = this.ctx.storage.sql.exec<{ transfer_id: string }>(
+      "SELECT transfer_id FROM reserved_transfers WHERE next_attempt_ms <= ? ORDER BY next_attempt_ms LIMIT 32",
+      nowMs
+    ).toArray();
+    await Promise.all([
+      expiredCleanup,
+      this.reconcileFallbackCleanup(nowMs),
+      ...dueQuota.map(({ transfer_id }) => this.flushReservedQuota(transfer_id)),
+    ]);
+    await this.scheduleNextAlarm();
   }
 
   private resolveOrigin(request: Request): string {
@@ -787,6 +968,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
       return jsonErr(400, "invalid_path");
     }
     const mailboxId = parts[0];
+    if (parts.length === 2 && parts[1] === "reserved-transfers") {
+      if (request.method !== "POST") return jsonErr(405, "method_not_allowed");
+      return this.handleCreateTransfer(request, mailboxId, true);
+    }
     this.setMailboxId(mailboxId);
 
     if (parts.length === 3 && parts[1] === "senders") {
@@ -916,7 +1101,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     return new Response(null, { status: 204 });
   }
 
-  private async handleCreateTransfer(request: Request, mailboxId: string): Promise<Response> {
+  private async handleCreateTransfer(request: Request, mailboxId: string, releasable = false): Promise<Response> {
     const tok = this.bearerToken(request);
     if (!tok) return jsonErr(401, "unauthorized");
     const sender = await this.authorizeSender(tok);
@@ -929,6 +1114,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
     const rawContentType = (request.headers.get("Content-Type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
     const isInlineReq = rawContentType === INLINE_CONTENT_TYPE;
+    if (releasable && rawContentType !== "application/json") return jsonErr(415, "unsupported_media_type");
 
     let env: Envelope;
     let inlineCt: Uint8Array | null = null;
@@ -951,11 +1137,21 @@ export class MailboxDurableObject extends DurableObject<Env> {
     }
 
     const rawInternalMax = request.headers.get("X-Internal-Max-Transfer-Bytes");
-    const effectiveMaxBytes = this.effectiveSenderMaxBytes(sender, rawInternalMax);
+    const senderMaxBytes = this.effectiveSenderMaxBytes(sender, rawInternalMax);
+    const effectiveMaxBytes = releasable
+      ? Math.min(senderMaxBytes, SINGLE_CHUNK_THRESHOLD + GCM_TAG_SIZE)
+      : senderMaxBytes;
 
     const nowMs = Date.now();
     const validated = this.validateEnvelope(env, effectiveMaxBytes, nowMs);
     if (validated instanceof Response) return validated;
+    if (releasable) {
+      if (env.total_chunks !== 1) return jsonErr(400, "invalid_chunk_count");
+      if (env.total_ciphertext_bytes > env.chunk_size + GCM_TAG_SIZE) return jsonErr(400, "size_mismatch");
+      if (!Number.isSafeInteger(env.expires_ms) || env.expires_ms <= 0 || env.expires_ms > nowMs + this.maxTtlMs) {
+        return jsonErr(400, "invalid_expiry");
+      }
+    }
 
     if (inlineCt !== null) {
       if (env.total_chunks !== 1) return jsonErr(400, "invalid_chunk_count");
@@ -991,12 +1187,15 @@ export class MailboxDurableObject extends DurableObject<Env> {
       );
       if (barrierValidated instanceof Response) return barrierValidated;
       this.sweepExpiredReservations(signingAtMs);
-      if (this.deletingTransfers.has(env.transfer_id) || this.getTransfer(env.transfer_id)) {
+      if (releasable) {
+        return this.createReservedTransfer(request, mailboxId, env, sender, payloadHash, storageProfile, s3, signingAtMs);
+      }
+      if (this.deletingTransfers.has(env.transfer_id) || this.getTransfer(env.transfer_id) ||
+          this.getReservedTransfer(env.transfer_id)) {
         return jsonErr(409, "already_exists");
       }
 
-      const activeCount = this.ctx.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM transfers_v2").one().c;
-      if (activeCount >= this.maxTransfers) return jsonErr(429, "mailbox_full");
+      if (this.activeTransferCount() >= this.maxTransfers) return jsonErr(429, "mailbox_full");
 
       const cloudSubject = request.headers.get("X-Internal-Cloud-Subject")?.trim() || null;
       const authorityEpochHeader = request.headers.get("X-Internal-Authority-Epoch")?.trim() || null;
@@ -1004,6 +1203,13 @@ export class MailboxDurableObject extends DurableObject<Env> {
       const isLocalRelayMode = authorityEpochHeader !== null;
       const isManagedTransfer = Boolean(cloudSubject || cloudKeyHash);
       let appliedMonthStart: number | null = null;
+
+      if (!isManagedTransfer &&
+          this.ctx.storage.sql.exec(
+            "SELECT 1 FROM transfer_reservations WHERE transfer_id = ? AND status <> 'unmetered'", env.transfer_id
+          ).toArray().length) {
+        return jsonErr(409, "already_exists");
+      }
 
       if (isManagedTransfer) {
         let authorityEpoch = 0;
@@ -1165,6 +1371,15 @@ export class MailboxDurableObject extends DurableObject<Env> {
       };
 
       const markReservationCommittedSql = () => {
+        if (!isManagedTransfer) {
+          // Preserve legacy unmetered recreation, but fence a switch to quota-backed creation.
+          this.ctx.storage.sql.exec(
+            `INSERT OR REPLACE INTO transfer_reservations (
+              transfer_id, reservation_id, subject, month_start_ms, bytes, status, created_at_ms, expires_at_ms, payload_hash
+            ) VALUES (?, '', '', 0, ?, 'unmetered', ?, ?, ?)`,
+            env.transfer_id, env.total_ciphertext_bytes, signingAtMs, validated.expiresAtMs, payloadHash
+          );
+        }
         if (isManagedTransfer && appliedMonthStart !== null) {
           this.ctx.storage.sql.exec(
             `UPDATE transfer_reservations
@@ -1317,6 +1532,130 @@ export class MailboxDurableObject extends DurableObject<Env> {
     });
   }
 
+  private async createReservedTransfer(
+    request: Request, mailboxId: string, envelope: Envelope, sender: SenderRow, payloadHash: string,
+    profile: StorageProfile, s3: S3Client, nowMs: number
+  ): Promise<Response> {
+    const subject = request.headers.get("X-Internal-Cloud-Subject");
+    const epochHeader = request.headers.get("X-Internal-Authority-Epoch");
+    const authorityEpoch = Number(epochHeader);
+    const ns = this.env.ACCOUNT_DO;
+    if (!ns || !subject || epochHeader === null || !Number.isSafeInteger(authorityEpoch) || authorityEpoch < 0) {
+      return jsonErr(503, "quota_unavailable");
+    }
+
+    const id = envelope.transfer_id;
+    if (this.hasReservationCancellation(sender.token_hash, id, nowMs)) {
+      return jsonErr(409, "reservation_cancelled");
+    }
+    const existing = this.getTransfer(id);
+    let reserved = this.getReservedTransfer(id);
+    const newIntent = reserved === undefined;
+    if (this.deletingTransfers.has(id) || (existing && !reserved) ||
+        this.ctx.storage.sql.exec("SELECT 1 FROM transfer_reservations WHERE transfer_id = ?", id).toArray().length) {
+      return jsonErr(409, "already_exists");
+    }
+    if (reserved) {
+      if (reserved.terminal || reserved.expires_at_ms <= nowMs || reserved.subject !== subject ||
+          reserved.sender_hash !== sender.token_hash || reserved.payload_hash !== payloadHash) {
+        return jsonErr(409, "already_exists");
+      }
+    } else {
+      if (this.activeTransferCount() >= this.maxTransfers) return jsonErr(429, "mailbox_full");
+      reserved = this.ctx.storage.sql.exec<ReservedTransfer>(
+        `INSERT INTO reserved_transfers (
+          transfer_id, reservation_id, subject, sender_hash, payload_hash, bytes, expires_at_ms, retain_until_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        id, crypto.randomUUID(), subject, sender.token_hash, payloadHash, envelope.total_ciphertext_bytes,
+        envelope.expires_ms, nowMs + this.maxTtlMs
+      ).one();
+    }
+
+    if (existing) {
+      profile = parseStorageProfile(existing.storage_profile);
+      const currentStorage = hasS3Profile(this.env, profile) && this.getS3ClientForProfile(profile);
+      if (!currentStorage) return jsonErr(503, "s3_not_configured");
+      s3 = currentStorage;
+    }
+
+    if (reserved.month_start_ms === null) {
+      // Persist the intent and its expiry alarm before the account can create a hold.
+      await this.scheduleNextAlarm();
+      let result: ReserveQuotaResult;
+      try {
+        result = await ns.get(ns.idFromName(subject)).reserveQuota({
+          reservation_id: reserved.reservation_id,
+          subject,
+          bytes: reserved.bytes,
+          authority_epoch: authorityEpoch,
+          expires_at_ms: reserved.expires_at_ms,
+          releasable: true,
+        });
+      } catch {
+        return jsonErr(503, "quota_unavailable");
+      }
+      if (!result.reserved || result.month_start_ms === undefined) {
+        // A definite budget rejection leaves no hold. Keep intents with uncertain outcomes.
+        if (result.status === 429 || result.status === 400 || (newIntent && result.status === 503)) {
+          this.ctx.storage.sql.exec("DELETE FROM reserved_transfers WHERE transfer_id = ?", id);
+          await this.scheduleNextAlarm();
+        }
+        const headers = new Headers();
+        if (result.retry_after_sec) headers.set("Retry-After", String(result.retry_after_sec));
+        return Response.json({ error: result.error ?? "quota_unavailable" }, { status: result.status ?? 503, headers });
+      }
+      reserved.month_start_ms = result.month_start_ms;
+    }
+
+    const signAtMs = Date.now();
+    if (signAtMs >= reserved.expires_at_ms) {
+      await this.cancelReservedIntent(reserved, signAtMs);
+      return jsonErr(400, "expired");
+    }
+    const uploadKey = reserved.upload_key ?? `${s3.objectKey(mailboxId, id, 0)}/reserved/${reserved.reservation_id}`;
+    const signed = await s3.presignPut(
+      uploadKey,
+      this.presignTtlFor(signAtMs, reserved.expires_at_ms, s3.presignTtlSec), signAtMs, reserved.bytes
+    );
+    if (Date.now() >= reserved.expires_at_ms) {
+      await this.cancelReservedIntent(reserved, Date.now());
+      return jsonErr(400, "expired");
+    }
+
+    if (!existing) {
+      const available = encodeBitmap(newBitmap(1));
+      const evt = this.ctx.storage.transactionSync(() => {
+        this.setMailboxId(mailboxId);
+        this.ctx.storage.sql.exec(
+          "UPDATE reserved_transfers SET month_start_ms = ?, upload_key = ? WHERE transfer_id = ?",
+          reserved.month_start_ms, uploadKey, id
+        );
+        this.ctx.storage.sql.exec(
+          `INSERT INTO transfers_v2 (
+            transfer_id, sender_hash, envelope_json, chunk_sizes_json, available_b64,
+            total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile
+          ) VALUES (?, ?, ?, '{}', ?, 1, ?, ?, ?, ?)`,
+          id, sender.token_hash, JSON.stringify(envelope), available, envelope.chunk_size,
+          reserved.bytes, reserved.expires_at_ms, profile
+        );
+        return this.recordEvent({
+          event: "transfer_announced", transfer_id: id, envelope,
+          available_bitmap: available, expires_at_ms: reserved.expires_at_ms,
+        });
+      });
+      this.broadcastEvent(evt);
+    }
+
+    return Response.json({
+      transfer_id: id,
+      expires_at_ms: reserved.expires_at_ms,
+      max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
+      upload_mode: "presigned",
+      upload_urls: [{ index: 0, ...signed }],
+      ...(new URL(request.url).origin === OFFICIAL_RELAY_ORIGIN && { relay_upload_fallback: true }),
+    });
+  }
+
   private async handleRelayChunkUpload(
     request: Request,
     mailboxId: string,
@@ -1382,10 +1721,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
         // Each attempt has its own key outside the sender's presigned PUT grants.
         const key = `${s3.objectKey(mailboxId, transferId, index)}/fallback/${crypto.randomUUID()}`;
         const startedAtMs = Date.now();
-        this.ctx.storage.sql.exec(
-          "INSERT INTO fallback_cleanup VALUES (?, ?, ?, ?)",
-          key, profile, startedAtMs + FALLBACK_CLEANUP_RETRY_MS, startedAtMs + FALLBACK_CLEANUP_WINDOW_MS
-        );
+        this.queueObjectCleanup(key, profile,
+          startedAtMs + FALLBACK_CLEANUP_RETRY_MS, startedAtMs + FALLBACK_CLEANUP_WINDOW_MS);
         await this.scheduleNextAlarm();
         const isActive = () => latest.expires_at_ms > Date.now() && this.chunkOperations.get(transferId) === operations;
         if (!isActive()) {
@@ -1443,13 +1780,15 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (index < 0 || index >= tr.total_chunks) return jsonErr(400, "invalid_chunk_index");
     if (isInlineChunkMeta(readChunkSizes(tr)[index])) return jsonErr(409, "conflict");
 
-    const s3 = this.getS3ClientForProfile(parseStorageProfile(tr.storage_profile));
+    const reserved = this.getReservedTransfer(transferId);
+    const profile = parseStorageProfile(tr.storage_profile);
+    const s3 = (!reserved || hasS3Profile(this.env, profile)) && this.getS3ClientForProfile(profile);
     if (!s3) return jsonErr(503, "s3_not_configured");
 
     const signed = await s3.presignPut(
-      s3.objectKey(mailboxId, transferId, index),
+      reserved?.upload_key ?? s3.objectKey(mailboxId, transferId, index),
       this.presignTtlFor(nowMs, tr.expires_at_ms, s3.presignTtlSec),
-      nowMs
+      nowMs, reserved?.bytes
     );
     return Response.json(signed);
   }
@@ -1474,13 +1813,17 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (index < 0 || index >= tr.total_chunks) return jsonErr(400, "invalid_chunk_index");
     if (isInlineChunkMeta(readChunkSizes(tr)[index])) return jsonErr(409, "conflict");
 
-    const s3 = this.getS3ClientForProfile(parseStorageProfile(tr.storage_profile));
+    const reserved = this.getReservedTransfer(transferId);
+    if (reserved?.committed_bytes) return new Response(null, { status: 204 });
+    const profile = parseStorageProfile(tr.storage_profile);
+    const s3 = (!reserved || hasS3Profile(this.env, profile)) && this.getS3ClientForProfile(profile);
     if (!s3) return jsonErr(503, "s3_not_configured");
 
     return this.withChunkOperation(transferId, index, async (operations) => {
       const entry = readChunkSizes(tr)[index];
       const fallback = entry && typeof entry !== "number" && "fallback" in entry && entry.fallback ? entry : undefined;
-      const key = fallback?.key ?? s3.objectKey(mailboxId, transferId, index);
+      const uploadKey = reserved?.upload_key ?? s3.objectKey(mailboxId, transferId, index);
+      const key = fallback?.key ?? uploadKey;
       let meta;
       try {
         meta = await timeRelayStep("storage_upload_head", () => s3.headObject(key, nowMs));
@@ -1512,9 +1855,20 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }
 
       // A fallback key already holds the verified bytes and has no public PUT grant.
+      const snapshotKey = reserved && !fallback ? `${key}/committed/${crypto.randomUUID()}` : undefined;
+      if (snapshotKey) {
+        this.queueObjectCleanup(snapshotKey, profile,
+          Date.now() + FALLBACK_CLEANUP_RETRY_MS, Date.now() + FALLBACK_CLEANUP_WINDOW_MS);
+        await this.scheduleNextAlarm();
+        if (this.chunkOperations.get(transferId) !== operations) {
+          this.clearFallbackCleanup(snapshotKey);
+          return jsonErr(410, "gone");
+        }
+        this.fallbackWrites.add(snapshotKey);
+      }
       const snapshotting = fallback
         ? Promise.resolve<CommittedChunk>({ size: meta.size, key, etag: meta.etag, fallback: true })
-        : this.snapshotChunk(s3, key, meta);
+        : this.snapshotChunk(s3, key, meta, snapshotKey);
       const committing = snapshotting.then(async (snapshot) => {
         // Sign before re-reading the transfer so the state update and live publication stay synchronous.
         const signAtMs = Date.now();
@@ -1527,7 +1881,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
         const latest = this.getCurrentTransfer(tr);
         const committedAtMs = Date.now();
         if (!latest || latest.expires_at_ms <= committedAtMs || this.chunkOperations.get(transferId) !== operations) {
-          await s3.deleteObject(snapshot.key).catch(() => undefined);
+          await s3.deleteObject(snapshot.key).then(
+            () => { if (snapshotKey) this.clearFallbackCleanup(snapshotKey); },
+            () => undefined
+          );
           return jsonErr(410, "gone");
         }
         const sizes = readChunkSizes(latest);
@@ -1552,6 +1909,13 @@ export class MailboxDurableObject extends DurableObject<Env> {
         const updatedB64 = encodeBitmap(bm);
         const { evt, notificationId } = this.ctx.storage.transactionSync(() => {
           this.saveChunkState(transferId, updatedB64, sizes);
+          if (reserved) {
+            this.ctx.storage.sql.exec(
+              "UPDATE reserved_transfers SET committed_bytes = ?, next_attempt_ms = ? WHERE transfer_id = ?",
+              snapshot.size, committedAtMs, transferId
+            );
+            if (snapshotKey) this.clearFallbackCleanup(snapshotKey);
+          }
           const notificationId = this.ctx.storage.sql.exec<{ notification_id: string }>(
             `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
              VALUES (?, ?, ?, ?)
@@ -1574,6 +1938,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
           });
           return { evt, notificationId };
         });
+        if (reserved) this.ctx.waitUntil(this.flushReservedQuota(transferId));
         this.broadcastEvent(evt, downloadGrant, notificationId ? {
           notification_id: notificationId,
           envelope: JSON.parse(latest.envelope_json) as Envelope,
@@ -1587,7 +1952,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
           await s3.deleteObject(previous.key).catch(() => undefined);
         }
         return new Response(null, { status: 204 });
-      }, () => jsonErr(502, "storage_error"));
+      }, () => jsonErr(502, "storage_error")).finally(() => {
+        if (snapshotKey) this.fallbackWrites.delete(snapshotKey);
+      });
       operations.set(index, committing.then(() => undefined, () => undefined));
       return committing;
     });
@@ -1645,7 +2012,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
       });
     }
 
-    const s3 = this.getS3ClientForProfile(parseStorageProfile(tr.storage_profile));
+    const profile = parseStorageProfile(tr.storage_profile);
+    const reserved = this.getReservedTransfer(transferId);
+    const s3 = (!reserved || hasS3Profile(this.env, profile)) && this.getS3ClientForProfile(profile);
     if (!s3) return jsonErr(503, "s3_not_configured");
 
     if (typeof chunk === "number") {
@@ -1685,10 +2054,15 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (authErr) return authErr;
 
     const transfer = this.getTransfer(transferId);
+    const reserved = this.getReservedTransfer(transferId);
+    let finished = true;
     if (transfer) {
-      await this.deleteStoredTransfer(mailboxId, transfer);
-      await this.scheduleNextAlarm();
+      finished = await this.deleteStoredTransfer(mailboxId, transfer, reserved);
+    } else if (reserved) {
+      finished = await this.cancelReservedIntent(reserved, Date.now());
     }
+    if (transfer || reserved) await this.scheduleNextAlarm();
+    if (!finished) return jsonErr(503, "quota_unavailable");
     console.info({ relay_step: "transfer_receipt", outcome: transfer ? "recorded" : "settled" });
     return new Response(null, { status: 204 });
   }
@@ -1711,6 +2085,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
   }
 
   private async handleDeleteTransfer(request: Request, mailboxId: string, transferId: string): Promise<Response> {
+    const reservationCancel = request.headers.get(RESERVATION_CANCEL_HEADER) === "1";
     const tok = this.bearerToken(request);
     let senderHash: string | undefined;
     if (tok) {
@@ -1718,17 +2093,55 @@ export class MailboxDurableObject extends DurableObject<Env> {
       if (!sender) return jsonErr(403, "forbidden");
       senderHash = sender.token_hash;
     } else {
+      if (reservationCancel) return jsonErr(401, "unauthorized");
       const authErr = await this.verifyOwner(request, mailboxId, new Uint8Array(0));
       if (authErr) return authErr;
     }
 
     const transfer = this.getTransfer(transferId);
+    const reserved = this.getReservedTransfer(transferId);
+    if (senderHash && ((transfer && transfer.sender_hash !== senderHash) ||
+        (reserved && reserved.sender_hash !== senderHash))) return jsonErr(403, "forbidden");
+    if (reservationCancel && senderHash && !reserved) {
+      if (transfer) return jsonErr(409, "not_reserved_transfer");
+      return this.recordReservationCancellation(senderHash, transferId);
+    }
+    let finished = true;
     if (transfer) {
-      if (senderHash && transfer.sender_hash !== senderHash) return jsonErr(403, "forbidden");
-      await this.deleteStoredTransfer(mailboxId, transfer);
+      finished = await this.deleteStoredTransfer(mailboxId, transfer, reserved);
+    } else if (reserved) {
+      finished = await this.cancelReservedIntent(reserved, Date.now());
+    }
+    if (transfer || reserved) await this.scheduleNextAlarm();
+    const headers = reservationCancel ? { [RESERVATION_CANCEL_HEADER]: "1" } : undefined;
+    return finished ? new Response(null, { status: 204, headers }) : jsonErr(503, "quota_unavailable");
+  }
+
+  private hasReservationCancellation(senderHash: string, transferId: string, nowMs: number): boolean {
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM reserved_cancellations WHERE sender_hash = ? AND transfer_id = ? AND expires_at_ms > ?",
+      senderHash, transferId, nowMs
+    ).toArray().length > 0;
+  }
+
+  private async recordReservationCancellation(senderHash: string, transferId: string): Promise<Response> {
+    const nowMs = Date.now();
+    this.ctx.storage.sql.exec("DELETE FROM reserved_cancellations WHERE expires_at_ms <= ?", nowMs);
+    if (!this.hasReservationCancellation(senderHash, transferId, nowMs)) {
+      const { total, sender } = this.ctx.storage.sql.exec<{ total: number; sender: number }>(
+        "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE sender_hash = ?) AS sender FROM reserved_cancellations",
+        senderHash
+      ).one();
+      if (sender >= MAX_PRE_CANCELS_PER_SENDER || total >= MAX_PRE_CANCELS_PER_MAILBOX) {
+        return jsonErr(429, "reservation_cancel_limit");
+      }
+      this.ctx.storage.sql.exec(
+        "INSERT INTO reserved_cancellations VALUES (?, ?, ?)",
+        senderHash, transferId, nowMs + this.maxTtlMs
+      );
       await this.scheduleNextAlarm();
     }
-    return new Response(null, { status: 204 });
+    return new Response(null, { status: 202, headers: { [RESERVATION_CANCEL_HEADER]: "1" } });
   }
 
   private async handleDeleteSubscription(request: Request, mailboxId: string): Promise<Response> {

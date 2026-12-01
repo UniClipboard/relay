@@ -2,6 +2,7 @@
 
 import {
   ACCESS_KEY_HEADER,
+  RESERVATION_CANCEL_HEADER,
   type AuthEnv,
   clearCloudVerifyCache,
   isAuthorityManaged,
@@ -433,11 +434,41 @@ export default {
 
       const prefix = "/v1/relay/mailboxes/";
       const rawParts = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length).split("/") : [];
-      const isCreateTransfer = request.method === "POST" && rawParts.length === 2 && rawParts[1] === "transfers";
+      const isReservedCreate = request.method === "POST" && rawParts.length === 2 && rawParts[1] === "reserved-transfers";
+      const reservationCancel = request.method === "DELETE" && rawParts.length === 3 && rawParts[1] === "transfers"
+        ? request.headers.get(RESERVATION_CANCEL_HEADER)
+        : null;
+      const isCreateTransfer = request.method === "POST" && rawParts.length === 2 &&
+        (rawParts[1] === "transfers" || isReservedCreate);
       const isEventsStream = request.method === "GET" && rawParts.length === 2 && rawParts[1] === "events";
 
       const authorityManaged = isAuthorityManaged(env);
-      const authority = authorityManaged ? await getAuthorityState(env, isCreateTransfer) : null;
+      const authority = authorityManaged
+        ? await getAuthorityState(env, isCreateTransfer || reservationCancel !== null)
+        : null;
+
+      if (reservationCancel !== null) {
+        if (reservationCancel !== "1") {
+          return Response.json({ error: "invalid_reservation_cancel" }, { status: 400 });
+        }
+        if (authority?.auth_source !== "local") {
+          return Response.json({ error: "reserved_transfers_unavailable" }, { status: 404 });
+        }
+      }
+      if (isReservedCreate) {
+        if (!validMailboxId(rawParts[0])) {
+          return Response.json({ error: "invalid_path" }, { status: 400 });
+        }
+        if (authority?.mode === "paused") {
+          return Response.json(
+            { error: "quota_handoff_in_progress" },
+            { status: 503, headers: { "Retry-After": "5" } }
+          );
+        }
+        if (authority?.mode !== "relay" || authority.auth_source !== "local") {
+          return Response.json({ error: "reserved_transfers_unavailable" }, { status: 404 });
+        }
+      }
 
       const presentedKey = request.headers.get(ACCESS_KEY_HEADER);
       const authResult =
@@ -449,6 +480,9 @@ export default {
           { error: authResult.error ?? "unauthorized" },
           { status: authResult.status || 401 }
         );
+      }
+      if ((isReservedCreate || reservationCancel !== null) && (!authResult.subject || !authResult.cloudKeyHash)) {
+        return Response.json({ error: "forbidden" }, { status: 403 });
       }
 
       if (env.RATE_LIMITER && url.pathname.startsWith("/v1/relay/")) {

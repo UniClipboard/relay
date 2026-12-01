@@ -23,6 +23,7 @@ const MOCK_CN_S3_ORIGIN = "https://unic-cn-bucket.mock-cos-cn.example";
 const MOCK_CLOUD_VERIFY_URL = "https://mock-cloud.example/api/relay/v2/keys/verify";
 const PROJECTION_SECRET = "test-projection-secret-0123456789";
 const CLOUD_VERIFY_SECRET = "test-cloud-verify-secret-0123456789";
+const PRE_CANCEL = { "X-Unic-Relay-Reservation-Cancel": "1" };
 
 function utcMonthStartMs(nowMs: number): number {
   const d = new Date(nowMs);
@@ -368,6 +369,524 @@ describe("Official Relay Local Projection, Authority Handoff & Atomic Quota E2E"
       await cleanups.pop()!();
     }
     vi.restoreAllMocks();
+  });
+
+  async function reservedQuotaFixture(quotaUnits: number) {
+    const ct = hexToBytes(vector.transfer.ciphertexts_hex[0]);
+    const bytes = ct.byteLength;
+    const subject = `usr_reserved_${crypto.randomUUID()}`;
+    const accessKey = `uc_dc_reserved_${crypto.randomUUID()}`;
+    const keyHash = bytesToHex(await sha256(utf8Bytes(accessKey)));
+    const staticKey = "reserved-fixture-static-key";
+    const workerEnv = makeLocalEnv({ RELAY_ACCESS_KEY: staticKey });
+    const month = utcMonthStartMs(Date.now());
+    type Settlement = { reservation_id: string; subject: string; month_start_ms: number; bytes: number };
+    const remote = new Map<string, Settlement>();
+    let loseSettlementResponse = false;
+    const enableSettlement = (loseFirstResponse = false) => {
+      loseSettlementResponse = loseFirstResponse;
+      cloudSettleHandler = async (request) => {
+        const { entries } = await request.json<{ entries: Settlement[] }>();
+        const results = entries.map((entry) => {
+          expect(entry.subject === subject && entry.bytes > 0).toBe(true);
+          const old = remote.get(entry.reservation_id);
+          if (old) expect(entry).toEqual(old);
+          else remote.set(entry.reservation_id, entry);
+          return { reservation_id: entry.reservation_id, status: "settled" };
+        });
+        if (loseSettlementResponse) {
+          loseSettlementResponse = false;
+          throw new Error("fixture lost the settlement response after recording the charge");
+        }
+        return Response.json({ results });
+      };
+    };
+    const activate = async () => {
+      await handoffToRelay(
+        workerEnv, 1, [{ subject, quota_bytes: quotaUnits * bytes, used_bytes: 0, revision: 1 }],
+        [{ key_hash: keyHash, subject, scope: "relay", expires_at_ms: null, max_transfer_bytes: null, revoked: false, revision: 1 }],
+        month
+      );
+      await configureAccountDoEnv(subject, workerEnv);
+    };
+    const account = () => env.ACCOUNT_DO.get(env.ACCOUNT_DO.idFromName(subject));
+    const accountState = () => runInDurableObject(account(), (_i, state) => ({
+      ...state.storage.sql.exec<{ used_bytes: number; month_start_ms: number }>(
+        "SELECT used_bytes, month_start_ms FROM account_state"
+      ).one(),
+      entries: state.storage.sql.exec<{ reservation_id: string; status: string; bytes: number; month_start_ms: number }>(
+        "SELECT reservation_id, status, bytes, month_start_ms FROM reservations ORDER BY status, reservation_id"
+      ).toArray(),
+    }));
+    const settleDueRows = async () => {
+      await runInDurableObject(account(), (_i, state) => {
+        state.storage.sql.exec("UPDATE reservations SET next_attempt_ms = 0 WHERE status = 'pending'");
+        return state.storage.setAlarm(Date.now());
+      });
+      expect(await runDurableObjectAlarm(account())).toBe(true);
+    };
+    const createMailbox = async () => {
+      const owner = await generateOwner();
+      const token = `dt_reserved_${crypto.randomUUID()}`;
+      const path = `/v1/relay/mailboxes/${owner.mailboxId}`;
+      const call = (pathname: string, init: RequestInit, key = accessKey, workerBindings = workerEnv) => {
+        const headers = new Headers(init.headers);
+        if (key) headers.set("X-Unic-Relay-Key", key);
+        return worker.fetch(new Request(`${OFFICIAL_ORIGIN}${path}${pathname}`, { ...init, headers }), workerBindings);
+      };
+      const ownerReq = async (method: string, route: string) =>
+        call(route, { method, headers: await signOwnerHeaders(owner, method, path + route) });
+      const sendRequest = (
+        method: string, route: string, body?: string | Uint8Array, key?: string, bindings?: Env,
+        extraHeaders?: Record<string, string>, senderToken = token
+      ) =>
+        call(route, {
+          method,
+          headers: {
+            Authorization: `Bearer ${senderToken}`,
+            "Content-Type": body instanceof Uint8Array ? "application/octet-stream" : "application/json",
+            ...extraHeaders,
+          },
+          body,
+        }, key, bindings);
+      const create = (payload: ReturnType<typeof makeEnvelope>, route = "/reserved-transfers", key?: string, bindings?: Env) =>
+        sendRequest("POST", route, JSON.stringify(payload), key, bindings);
+      const register = async (senderToken = token) =>
+        expect((await ownerReq("PUT", `/senders/${await tokenHashHex(senderToken)}`)).status).toBe(204);
+      const transfers = async () => {
+        const listed = await ownerReq("GET", "/transfers");
+        expect(listed.status).toBe(200);
+        return (await listed.json<{ transfers: Array<{ transfer_id: string; available_bitmap: string }> }>()).transfers;
+      };
+      return {
+        get stub() { return env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(owner.mailboxId)); },
+        create, ownerReq, register, sendRequest, transfers,
+      };
+    };
+    return {
+      bytes, ct, subject, staticKey, workerEnv, month, get account() { return account(); }, accountState, activate,
+      createMailbox, enableSettlement, remote, settleDueRows,
+    };
+  }
+
+  async function reservedGrant(response: Response): Promise<string> {
+    expect(response.status).toBe(200);
+    const payload = await response.json<{
+      upload_mode: string;
+      upload_urls: Array<{ url: string; index: number; method: string }>;
+      relay_upload_fallback: boolean;
+    }>();
+    expect(payload.upload_mode).toBe("presigned");
+    expect(payload.relay_upload_fallback).toBe(true);
+    expect(payload.upload_urls).toHaveLength(1);
+    const grant = payload.upload_urls[0];
+    expect(grant.index).toBe(0);
+    expect(grant.method).toBe("PUT");
+    expect(new URL(grant.url).searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;host");
+    return grant.url;
+  }
+
+  it("0042 fences a reserved create that reaches the Worker after an authenticated pre-cancel", async () => {
+    const f = await reservedQuotaFixture(1);
+    await f.activate();
+    const mb = await f.createMailbox();
+    await mb.register();
+    const envelope = makeEnvelope();
+    const path = `/transfers/${envelope.transfer_id}`;
+    const cancel = (other?: string) => mb.sendRequest("DELETE", path, undefined, undefined, undefined, PRE_CANCEL, other);
+    const firstCancel = await cancel();
+    const create = await mb.create(envelope);
+    const entries = (await f.accountState()).entries;
+    expect({
+      cancel: firstCancel.status, create: create.status,
+      heldBytes: entries.filter((entry) => entry.status === "held").reduce((sum, entry) => sum + entry.bytes, 0),
+    }).toEqual({ cancel: 202, create: 409, heldBytes: 0 });
+    expect(firstCancel.headers.get("X-Unic-Relay-Reservation-Cancel")).toBe("1");
+    expect(await create.json()).toEqual({ error: "reservation_cancelled" });
+    expect((await mb.transfers()).length).toBe(0);
+    await expect(runInDurableObject(mb.stub, (_i, state) => state.abort("fixture restart"))).rejects.toThrow();
+    expect((await cancel()).status).toBe(202);
+    expect((await mb.create(envelope)).status).toBe(409);
+
+    const other = `dt_fixture_other_${crypto.randomUUID()}`;
+    await mb.register(other);
+    await reservedGrant(await mb.sendRequest("POST", "/reserved-transfers", JSON.stringify(envelope),
+      undefined, undefined, undefined, other));
+    expect((await cancel()).status).toBe(403);
+    expect((await f.accountState()).entries.map(({ status }) => status)).toEqual(["held"]);
+    const actual = await cancel(other);
+    expect(actual.status).toBe(204);
+    expect(actual.headers.get("X-Unic-Relay-Reservation-Cancel")).toBe("1");
+    expect((await cancel(other)).status).toBe(204);
+    expect((await f.accountState()).entries.map(({ status }) => status)).toEqual(["released"]);
+    expect((await mb.transfers()).length).toBe(0);
+    expect(f.remote.size).toBe(0);
+  });
+
+  it("0042 expires and bounds pre-cancel records while retaining legacy DELETE and create behavior", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const f = await reservedQuotaFixture(2);
+    await f.activate();
+    const mb = await f.createMailbox();
+    await mb.register();
+    const sender = `dt_unregistered_${crypto.randomUUID()}`;
+    const legacy = makeEnvelope();
+    const path = (id: string) => `/transfers/${id}`;
+    const cancel = (id: string, senderToken?: string, accessKey?: string) =>
+      mb.sendRequest("DELETE", path(id), undefined, accessKey, undefined, PRE_CANCEL, senderToken);
+    expect((await cancel(legacy.transfer_id, sender)).status).toBe(403);
+    expect((await cancel(legacy.transfer_id, undefined, f.staticKey)).status).toBe(403);
+    expect((await mb.sendRequest("DELETE", path(legacy.transfer_id))).status).toBe(204);
+    expect((await cancel(legacy.transfer_id)).status).toBe(202);
+    expect((await mb.create(legacy, "/transfers")).status).toBe(200);
+    expect((await cancel(legacy.transfer_id)).status).toBe(409);
+    expect((await mb.sendRequest("DELETE", path(legacy.transfer_id))).status).toBe(204);
+    expect((await f.accountState()).used_bytes).toBe(f.bytes);
+    const ordinary = makeEnvelope();
+    expect((await mb.sendRequest("DELETE", path(ordinary.transfer_id))).status).toBe(204);
+    await reservedGrant(await mb.create(ordinary));
+    expect((await cancel(ordinary.transfer_id)).status).toBe(204);
+
+    const first = makeEnvelope();
+    expect((await cancel(first.transfer_id)).status).toBe(202);
+    for (let i = 0; i < 126; i++) {
+      expect((await cancel(makeEnvelope().transfer_id)).status).toBe(202);
+    }
+    expect((await cancel(makeEnvelope().transfer_id)).status).toBe(429);
+    const markerCount = () => runInDurableObject(mb.stub, (_i, state) =>
+      state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM reserved_cancellations").one().n
+    );
+    expect(await markerCount()).toBe(128);
+    now += 1_799_000;
+    expect((await cancel(first.transfer_id)).status).toBe(202);
+    now += 2_000;
+    expect(await runDurableObjectAlarm(mb.stub)).toBe(true);
+    expect(await markerCount()).toBe(0);
+    await reservedGrant(await mb.create(makeEnvelope({ transfer_id: first.transfer_id })));
+    expect((await cancel(first.transfer_id)).status).toBe(204);
+  });
+
+  it("0042 holds shared balance, releases staged bytes, and bills only a committed single chunk", async () => {
+    const f = await reservedQuotaFixture(1);
+    await f.activate();
+    f.enableSettlement();
+    const first = await f.createMailbox();
+    const second = await f.createMailbox();
+    await Promise.all([first.register(), second.register()]);
+    const t1 = makeEnvelope();
+    const t2 = makeEnvelope();
+    const replies = await Promise.all([first.create(t1), second.create(t2)]);
+    expect(replies.map((res) => res.status).sort()).toEqual([200, 429]);
+    const [winner, loser, held, denied] = replies[0].status === 200
+      ? [first, second, t1, t2] : [second, first, t2, t1];
+    const grant = await reservedGrant(replies.find((res) => res.status === 200)!);
+    const heldPath = `/transfers/${held.transfer_id}`;
+    const deniedPath = `/transfers/${denied.transfer_id}`;
+    expect((await winner.create(held, "/transfers")).status).toBe(409);
+    expect((await loser.create(denied, "/transfers")).status).toBe(429);
+    expect((await loser.transfers()).length).toBe(0);
+    expect(new URL(await reservedGrant(await winner.create(held))).pathname === new URL(grant).pathname).toBe(true);
+    expect((await fetch(grant, { method: "PUT", body: f.ct })).status).toBe(200);
+    expect(await f.accountState()).toMatchObject({ used_bytes: 0, entries: [{ status: "held", bytes: f.bytes }] });
+    expect((await winner.ownerReq("GET", `${heldPath}/chunks/0`)).status).toBe(404);
+    expect(f.remote.size).toBe(0);
+    expect(cloudSettleCalls).toBe(0);
+
+    // P2P won. Cancel even though the Relay ciphertext already landed in object storage.
+    expect((await winner.sendRequest("DELETE", heldPath)).status).toBe(204);
+    expect((await winner.sendRequest("DELETE", heldPath)).status).toBe(204);
+    expect((await winner.ownerReq("POST", `${heldPath}/ack`)).status).toBe(204);
+    expect((await winner.sendRequest("POST", `${heldPath}/chunks/0/commit`)).status).toBe(404);
+    expect((await winner.create(held)).status).toBe(409);
+    expect((await winner.create(held, "/transfers")).status).toBe(409);
+    expect(mockGlobalObjects.size).toBe(0);
+    expect(await f.accountState()).toMatchObject({ used_bytes: 0, entries: [{ status: "released" }] });
+
+    await reservedGrant(await loser.create(denied));
+    const refreshed = await loser.sendRequest("POST", `${deniedPath}/chunks/0/upload-url`);
+    expect(refreshed.status).toBe(200);
+    const refreshedGrant = (await refreshed.json<{ url: string }>()).url;
+    expect(new URL(refreshedGrant).searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;host");
+    // The S3 fixture skips signature validation. A bad staged object must still fail commit.
+    expect((await fetch(refreshedGrant, { method: "PUT", body: f.ct.slice(0, -1) })).status).toBe(200);
+    expect((await loser.sendRequest("POST", `${deniedPath}/chunks/0/commit`)).status).toBe(400);
+    expect((await f.accountState()).used_bytes).toBe(0);
+    expect((await fetch(refreshedGrant, { method: "PUT", body: f.ct })).status).toBe(200);
+    expect((await loser.sendRequest("POST", `${deniedPath}/chunks/0/commit`)).status).toBe(204);
+    const download = await loser.ownerReq("GET", `${deniedPath}/chunks/0`);
+    expect(download.status).toBe(200);
+    const body = await fetch((await download.json<{ url: string }>()).url);
+    expect(bytesToHex(await sha256(new Uint8Array(await body.arrayBuffer())))).toBe(bytesToHex(await sha256(f.ct)));
+    expect((await loser.sendRequest("POST", `${deniedPath}/chunks/0/commit`)).status).toBe(204);
+    expect((await loser.ownerReq("POST", `${deniedPath}/ack`)).status).toBe(204);
+    expect((await loser.sendRequest("DELETE", deniedPath)).status).toBe(204);
+    expect((await winner.create(makeEnvelope())).status).toBe(429);
+    expect(mockGlobalObjects.size).toBe(0);
+    expect(cloudVerifyCalls).toBe(0);
+    const local = await f.accountState();
+    expect(local.used_bytes).toBe(f.bytes);
+    expect(local.entries.map((r) => r.status)).toEqual(["pending", "released"]);
+    await f.settleDueRows();
+    expect([...f.remote.values()]).toEqual([{
+      reservation_id: local.entries[0].reservation_id, subject: f.subject, month_start_ms: f.month, bytes: f.bytes,
+    }]);
+  });
+
+  it("0042 rejects unsupported, unauthorized, and invalid reservations without holds or grants", async () => {
+    const f = await reservedQuotaFixture(2);
+    const mb = await f.createMailbox();
+    const envelope = makeEnvelope();
+    let response = await mb.create(envelope);
+    expect(response.status).toBe(404);
+    expect(cloudVerifyCalls).toBe(0);
+    response = await mb.create(envelope, "/reserved-transfers", f.staticKey, { ...f.workerEnv, CLOUD_PROJECTION_SECRET: undefined });
+    expect(response.status).toBe(404);
+    await f.activate();
+    expect((await mb.create(envelope)).status).toBe(403);
+    await mb.register();
+    expect((await mb.create(envelope, "/reserved-transfers", f.staticKey)).status).toBe(403);
+    expect((await mb.create(envelope, "/reserved-transfers", "")).status).toBe(401);
+    expect((await mb.create(envelope, "/reserved-transfers", "unprojected-fixture-key")).status).toBe(401);
+    expect((await mb.create({ ...envelope, expires_ms: 0 })).status).toBe(400);
+    expect((await mb.create({ ...envelope, total_chunks: 2, chunk_size: 256 * 1024,
+      chunk_hashes: vector.transfer.envelope.chunk_hashes })).status).toBe(400);
+    expect((await mb.create({ ...envelope, total_ciphertext_bytes: 3 * 1024 * 1024 })).status).toBe(413);
+    expect((await mb.create({ ...envelope, total_ciphertext_bytes: envelope.chunk_size + 17 })).status).toBe(400);
+    expect((await mb.sendRequest("POST", "/reserved-transfers", "{")).status).toBe(400);
+    expect((await authorityPrepare(f.workerEnv, { target_mode: "cloud", authority_epoch: 2 })).status).toBe(200);
+    response = await mb.create(envelope);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("5");
+    expect((await mb.transfers()).length).toBe(0);
+    expect((await f.accountState()).entries).toHaveLength(0);
+    expect(mockGlobalObjects.size + mockCnObjects.size).toBe(0);
+    expect(cloudVerifyCalls + cloudSettleCalls).toBe(0);
+  });
+
+  it("0042 keeps legacy create-time billing and blocks cross-entry replay after legacy DELETE", async () => {
+    const f = await reservedQuotaFixture(1);
+    await f.activate();
+    f.enableSettlement();
+    const mb = await f.createMailbox();
+    await mb.register();
+    const unmetered = makeEnvelope();
+    expect((await mb.create(unmetered, "/transfers", f.staticKey)).status).toBe(200);
+    expect((await mb.sendRequest("DELETE", `/transfers/${unmetered.transfer_id}`, undefined, f.staticKey)).status).toBe(204);
+    expect((await mb.create(unmetered)).status).toBe(409);
+    const envelope = makeEnvelope();
+    expect((await mb.create(envelope, "/transfers")).status).toBe(200);
+    expect((await mb.create(envelope)).status).toBe(409);
+    expect((await mb.sendRequest("DELETE", `/transfers/${envelope.transfer_id}`)).status).toBe(204);
+    expect((await mb.create(envelope)).status).toBe(409);
+    expect((await mb.create(envelope, "/transfers")).status).toBe(409);
+    expect((await mb.create(makeEnvelope())).status).toBe(429);
+    expect(await f.accountState()).toMatchObject({ used_bytes: f.bytes, entries: [{ status: "pending", bytes: f.bytes }] });
+    await f.settleDueRows();
+    expect([...f.remote.values()].map((row) => row.bytes)).toEqual([f.bytes]);
+  });
+
+  it("0042 lets DELETE win against a commit copying the ciphertext and cleans both object keys", async () => {
+    const f = await reservedQuotaFixture(1);
+    await f.activate();
+    const mb = await f.createMailbox();
+    await mb.register();
+    const envelope = makeEnvelope();
+    const grant = await reservedGrant(await mb.create(envelope));
+    const path = `/transfers/${envelope.transfer_id}`;
+    expect((await fetch(grant, { method: "PUT", body: f.ct })).status).toBe(200);
+
+    let copying = false;
+    let released = false;
+    const mockedFetch = vi.mocked(globalThis.fetch);
+    const dispatch = mockedFetch.getMockImplementation()!;
+    mockedFetch.mockImplementation(async (input, init) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      if (req.headers.has("x-amz-copy-source")) {
+        const response = await dispatch(req);
+        copying = true;
+        while (!released) await scheduler.wait(5);
+        return response;
+      }
+      return dispatch(req);
+    });
+
+    const commit = mb.sendRequest("POST", `${path}/chunks/0/commit`);
+    await vi.waitFor(() => expect(copying).toBe(true));
+    const cancel = mb.sendRequest("DELETE", path);
+    try {
+      await vi.waitFor(async () => {
+        expect(await f.accountState()).toMatchObject({ used_bytes: 0, entries: [{ status: "released" }] });
+        expect((await mb.transfers()).length).toBe(0);
+      });
+    } finally {
+      released = true;
+    }
+    expect((await cancel).status).toBe(204);
+    expect((await commit).status).toBe(410);
+    expect(mockGlobalObjects.size).toBe(0);
+    expect(cloudVerifyCalls + cloudSettleCalls).toBe(0);
+  });
+
+  it("0042 recovers a lost hold reply, abandoned intent, and late PUT after restart and expiry", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const f = await reservedQuotaFixture(1);
+    await f.activate();
+    const mb = await f.createMailbox();
+    await mb.register();
+    const lost = makeEnvelope({ expires_ms: now + 20_000 });
+    await runInDurableObject(mb.stub, (instance) => {
+      const holder = instance as unknown as { env: Env };
+      const ns = holder.env.ACCOUNT_DO;
+      holder.env = { ...holder.env, ACCOUNT_DO: {
+        idFromName: ns.idFromName.bind(ns),
+        get: (id: DurableObjectId) => {
+          const stub = ns.get(id);
+          return {
+            async reserveQuota(req: Parameters<typeof stub.reserveQuota>[0]) {
+              const response = await stub.reserveQuota(req);
+              if (response.reserved) throw new Error("fixture lost the reservation response");
+              return response;
+            },
+          };
+        },
+      } as unknown as typeof ns };
+    });
+    expect((await mb.create(lost)).status).toBe(503);
+    expect((await mb.transfers()).length).toBe(0);
+    expect((await mb.create(lost, "/transfers")).status).toBe(409);
+    const held = (await f.accountState()).entries[0];
+    expect(held.status).toBe("held");
+    await expect(runInDurableObject(mb.stub, (_i, state) => state.abort("fixture restart"))).rejects.toThrow();
+    await expect(runInDurableObject(f.account, (_i, state) => state.abort("fixture restart"))).rejects.toThrow();
+    expect((await mb.create(makeEnvelope())).status).toBe(429);
+    now += 21_000;
+    expect(await runDurableObjectAlarm(mb.stub)).toBe(true);
+    expect((await f.accountState()).entries).toEqual([{ ...held, status: "released" }]);
+
+    const staged = makeEnvelope({ expires_ms: now + 20_000 });
+    const grant = await reservedGrant(await mb.create(staged));
+    expect((await fetch(grant, { method: "PUT", body: f.ct })).status).toBe(200);
+    const stagedPath = `/transfers/${staged.transfer_id}`;
+    expect((await mb.sendRequest("DELETE", stagedPath)).status).toBe(204);
+    expect(mockGlobalObjects.size).toBe(0);
+    expect((await fetch(grant, { method: "PUT", body: f.ct })).status).toBe(200);
+
+    const expiring = makeEnvelope({ expires_ms: now + 20_000 });
+    const expiringGrant = await reservedGrant(await mb.create(expiring));
+    expect((await fetch(expiringGrant, { method: "PUT", body: f.ct })).status).toBe(200);
+    await expect(runInDurableObject(mb.stub, (_i, state) => state.abort("fixture restart"))).rejects.toThrow();
+    now += 81_000;
+    expect(await runDurableObjectAlarm(mb.stub)).toBe(true);
+    expect((await mb.transfers()).length).toBe(0);
+    expect(mockGlobalObjects.size).toBe(0);
+    expect((await f.accountState()).entries.map((r) => r.status)).toEqual(["released", "released", "released"]);
+    expect(await runInDurableObject(mb.stub, (_i, state) =>
+      state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM fallback_cleanup").one().n
+    )).toBe(0);
+    now += 8 * 24 * 60 * 60 * 1_000;
+    expect(await runDurableObjectAlarm(mb.stub)).toBe(true);
+    expect(await runDurableObjectAlarm(f.account)).toBe(true);
+    expect((await mb.create(expiring)).status).toBe(400);
+    expect((await f.accountState()).entries).toHaveLength(0);
+    expect(cloudVerifyCalls + cloudSettleCalls).toBe(0);
+  });
+
+  it.each(["release", "commit"])("0042 recovers an undelivered %s decision after mailbox restart", async (decision) => {
+    const f = await reservedQuotaFixture(1);
+    await f.activate();
+    const mb = await f.createMailbox();
+    await mb.register();
+    const envelope = makeEnvelope();
+    const grant = await reservedGrant(await mb.create(envelope));
+    const [held] = (await f.accountState()).entries;
+    await runInDurableObject(mb.stub, (instance) => {
+      const holder = instance as unknown as { env: Env };
+      const ns = holder.env.ACCOUNT_DO;
+      holder.env = { ...holder.env, ACCOUNT_DO: {
+        idFromName: ns.idFromName.bind(ns),
+        get: () => ({ finishReservedQuota: async () => { throw new Error("fixture account outage"); } }),
+      } as unknown as typeof ns };
+    });
+    const path = `/transfers/${envelope.transfer_id}`;
+    if (decision === "commit") {
+      expect((await fetch(grant, { method: "PUT", body: f.ct })).status).toBe(200);
+      expect((await mb.sendRequest("POST", `${path}/chunks/0/commit`)).status).toBe(204);
+    }
+    expect((await mb.sendRequest("DELETE", path)).status).toBe(503);
+    expect((await mb.create(envelope)).status).toBe(409);
+    expect((await f.accountState()).entries).toEqual([held]);
+    expect((await mb.transfers()).length).toBe(0);
+    await expect(runInDurableObject(mb.stub, (_i, state) => state.abort("fixture restart"))).rejects.toThrow();
+    await runInDurableObject(mb.stub, (_i, state) => {
+      state.storage.sql.exec("UPDATE reserved_transfers SET next_attempt_ms = 0 WHERE next_attempt_ms IS NOT NULL");
+      return state.storage.setAlarm(Date.now());
+    });
+    expect(await runDurableObjectAlarm(mb.stub)).toBe(true);
+    expect((await mb.sendRequest("DELETE", path)).status).toBe(204);
+    expect(mockGlobalObjects.size).toBe(0);
+    const final = await f.accountState();
+    expect(final.used_bytes).toBe(decision === "commit" ? f.bytes : 0);
+    expect(final.entries).toEqual([{ ...held, status: decision === "commit" ? "pending" : "released" }]);
+    expect(f.remote.size).toBe(0);
+  });
+
+  it("0042 preserves pre-rollover charge and release across Cloud outage, lost settle reply, and authority rollback", async () => {
+    const date = new Date();
+    const boundary = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1);
+    let now = boundary - 5_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const f = await reservedQuotaFixture(2);
+    await f.activate();
+    const mb = await f.createMailbox();
+    await mb.register();
+    const staged = makeEnvelope();
+    const cancelled = makeEnvelope();
+    const stagedPath = `/transfers/${staged.transfer_id}`;
+    const cancelledPath = `/transfers/${cancelled.transfer_id}`;
+    await reservedGrant(await mb.create(staged));
+    await reservedGrant(await mb.create(cancelled));
+    expect((await mb.sendRequest("PUT", `${stagedPath}/chunks/0/upload`, f.ct)).status).toBe(204);
+    expect((await mb.create(makeEnvelope())).status).toBe(429);
+    const oldEntries = (await f.accountState()).entries;
+    expect(oldEntries.map((row) => row.month_start_ms)).toEqual([f.month, f.month]);
+
+    now = boundary + 1_000;
+    const current = makeEnvelope();
+    await reservedGrant(await mb.create(staged)); // Lost HTTP response replay retains the original hold.
+    await reservedGrant(await mb.create(current));
+    expect((await f.accountState()).month_start_ms).toBe(boundary);
+    expect((await f.accountState()).entries.filter((row) => row.month_start_ms === f.month)).toEqual(oldEntries);
+
+    const epoch = 2;
+    expect((await authorityPrepare(f.workerEnv, { target_mode: "cloud", authority_epoch: epoch })).status).toBe(200);
+    const blocked = await authorityDrain(f.workerEnv, { authority_epoch: epoch });
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({ error: "drain_incomplete", pending_total: 3 });
+    expect((await authorityActivate(f.workerEnv, { target_mode: "cloud", authority_epoch: epoch })).status).toBe(409);
+    expect((await mb.create(makeEnvelope())).status).toBe(503);
+    expect((await mb.sendRequest("POST", `${stagedPath}/chunks/0/commit`)).status).toBe(204);
+    expect((await mb.sendRequest("DELETE", stagedPath)).status).toBe(204);
+    expect((await mb.sendRequest("DELETE", cancelledPath)).status).toBe(204);
+    expect((await mb.sendRequest("DELETE", `/transfers/${current.transfer_id}`)).status).toBe(204);
+    const local = await f.accountState();
+    expect(local.used_bytes).toBe(0);
+    expect(local.entries.map((row) => [row.status, row.month_start_ms]).sort()).toEqual([
+      ["pending", f.month], ["released", f.month], ["released", boundary],
+    ].sort());
+    expect((await authorityDrain(f.workerEnv, { authority_epoch: epoch })).status).toBe(409);
+
+    f.enableSettlement(true);
+    expect((await authorityDrain(f.workerEnv, { authority_epoch: epoch })).status).toBe(409);
+    expect(f.remote.size).toBe(1);
+    expect((await authorityDrain(f.workerEnv, { authority_epoch: epoch })).status).toBe(200);
+    expect((await authorityActivate(f.workerEnv, { target_mode: "cloud", authority_epoch: epoch })).status).toBe(200);
+    expect([...f.remote.values()]).toEqual([{
+      reservation_id: local.entries[0].reservation_id, subject: f.subject, month_start_ms: f.month, bytes: f.bytes,
+    }]);
+    expect(cloudVerifyCalls).toBe(0);
+    expect(mockGlobalObjects.size).toBe(0);
   });
 
   it("runs full transfer chain (direct + fallback + commit + SSE + refresh + download + ack) with zero uc-cloud calls even when Cloud is disconnected and DOs cold-restart", async () => {

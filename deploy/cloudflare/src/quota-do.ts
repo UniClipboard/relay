@@ -93,6 +93,16 @@ export interface ReserveQuotaRequest {
   bytes: number;
   authority_epoch: number;
   expires_at_ms?: number;
+  releasable?: true;
+}
+
+export interface FinishReservedQuotaRequest {
+  reservation_id: string;
+  subject: string;
+  month_start_ms: number | null;
+  bytes: number;
+  committed_bytes: number;
+  expires_at_ms: number;
 }
 
 export interface ReserveQuotaResult {
@@ -142,6 +152,7 @@ type ReservationRow = {
   next_attempt_ms: number | null;
   retry_delay_ms: number;
   expires_at_ms: number | null;
+  releasable: number;
 };
 
 type AuthorityRow = {
@@ -913,7 +924,8 @@ export class AccountDurableObject extends DurableObject<Env> {
           created_at_ms INTEGER NOT NULL,
           next_attempt_ms INTEGER,
           retry_delay_ms INTEGER NOT NULL,
-          expires_at_ms INTEGER
+          expires_at_ms INTEGER,
+          releasable INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS reservations_due
           ON reservations (next_attempt_ms)
@@ -938,6 +950,12 @@ export class AccountDurableObject extends DurableObject<Env> {
       if (!resCols.some((c) => c.name === "expires_at_ms")) {
         this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN expires_at_ms INTEGER");
       }
+      if (!resCols.some((c) => c.name === "releasable")) {
+        this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN releasable INTEGER NOT NULL DEFAULT 0");
+      }
+      this.ctx.storage.sql.exec(
+        "CREATE INDEX IF NOT EXISTS reservations_held ON reservations (month_start_ms) WHERE status = 'held'"
+      );
     });
   }
 
@@ -973,7 +991,7 @@ export class AccountDurableObject extends DurableObject<Env> {
           END
         ) AS m
          FROM reservations
-         WHERE status = 'settled'`,
+         WHERE status IN ('settled', 'released')`,
         SETTLED_RETENTION_MS,
         SETTLED_RETENTION_MS
       )
@@ -1041,7 +1059,7 @@ export class AccountDurableObject extends DurableObject<Env> {
 
     return this.ctx.storage.transactionSync(() => {
       const pendingCount = this.ctx.storage.sql
-        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM reservations WHERE status = 'pending'")
+        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM reservations WHERE status IN ('pending', 'held')")
         .one().c;
       if (pendingCount > 0) {
         return { kind: "account", applied: false, reason: "pending_reservations_exist" };
@@ -1155,10 +1173,15 @@ export class AccountDurableObject extends DurableObject<Env> {
       if (existing) {
         // Authoritative billing month belongs solely to the ledger that committed this reservation_id;
         // do not reject cross-UTC-month retries whose unconfirmed intent carried a different month.
-        if (existing.subject === req.subject && existing.bytes === req.bytes) {
+        if (existing.subject === req.subject && existing.bytes === req.bytes &&
+            existing.releasable === Number(Boolean(req.releasable)) && existing.status !== "released") {
           return { reserved: true, deduplicated: true, month_start_ms: existing.month_start_ms };
         }
         return { reserved: false, status: 409, error: "reservation_conflict" };
+      }
+
+      if (req.releasable && (!req.expires_at_ms || req.expires_at_ms <= nowMs)) {
+        return { reserved: false, status: 400, error: "expired" };
       }
 
       let acctMonthStart = acct.month_start_ms;
@@ -1168,7 +1191,11 @@ export class AccountDurableObject extends DurableObject<Env> {
         acctUsed = 0;
       }
 
-      if (acctUsed + req.bytes > acct.quota_bytes) {
+      const heldBytes = this.ctx.storage.sql.exec<{ n: number }>(
+        "SELECT COALESCE(SUM(bytes), 0) AS n FROM reservations WHERE status = 'held' AND month_start_ms = ?",
+        acctMonthStart
+      ).one().n;
+      if (acctUsed + heldBytes + req.bytes > acct.quota_bytes) {
         if (acctMonthStart !== acct.month_start_ms) {
           this.ctx.storage.sql.exec(
             "UPDATE account_state SET month_start_ms = ?, used_bytes = ? WHERE id = 1",
@@ -1188,28 +1215,79 @@ export class AccountDurableObject extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         "UPDATE account_state SET month_start_ms = ?, used_bytes = ? WHERE id = 1",
         acctMonthStart,
-        acctUsed + req.bytes
+        acctUsed + (req.releasable ? 0 : req.bytes)
       );
       this.ctx.storage.sql.exec(
         `INSERT INTO reservations (
-          reservation_id, subject, month_start_ms, bytes, status, created_at_ms, next_attempt_ms, retry_delay_ms, expires_at_ms
-        ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+          reservation_id, subject, month_start_ms, bytes, status, created_at_ms, next_attempt_ms, retry_delay_ms, expires_at_ms, releasable
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         req.reservation_id,
         req.subject,
         acctMonthStart,
         req.bytes,
+        req.releasable ? "held" : "pending",
         nowMs,
-        nowMs + settleDelay,
+        req.releasable ? null : nowMs + settleDelay,
         INITIAL_SETTLE_RETRY_MS,
-        req.expires_at_ms ?? null
+        req.expires_at_ms ?? null,
+        Number(Boolean(req.releasable))
       );
       return { reserved: true, deduplicated: false, month_start_ms: acctMonthStart };
     });
 
-    if (outcome.reserved && !outcome.deduplicated) {
+    if (outcome.reserved && !outcome.deduplicated && !req.releasable) {
       await this.scheduleNextAlarm();
     }
     return outcome;
+  }
+
+  async finishReservedQuota(req: FinishReservedQuotaRequest): Promise<boolean> {
+    const nowMs = Date.now();
+    const done = this.ctx.storage.transactionSync(() => {
+      // Phase 1 commits exactly one complete chunk, so the final amount is zero or the full hold.
+      if (req.committed_bytes !== 0 && req.committed_bytes !== req.bytes) return false;
+      const row = this.ctx.storage.sql.exec<ReservationRow>(
+        "SELECT * FROM reservations WHERE reservation_id = ?", req.reservation_id
+      ).toArray()[0];
+      if (!row) {
+        if (req.month_start_ms !== null) {
+          // Held and pending rows are never collected. After receipt retention, a
+          // missing confirmed hold means this mailbox decision already finished.
+          return req.expires_at_ms + SETTLED_RETENTION_MS <= nowMs;
+        }
+        if (req.committed_bytes !== 0) return false;
+        // Fence a create RPC that may still be in transit when an unconfirmed intent is cancelled.
+        if (nowMs < req.expires_at_ms) {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO reservations (
+              reservation_id, subject, month_start_ms, bytes, status, created_at_ms, retry_delay_ms, expires_at_ms, releasable
+            ) VALUES (?, ?, 0, ?, 'released', ?, 0, ?, 1)`,
+            req.reservation_id, req.subject, req.bytes, nowMs, req.expires_at_ms
+          );
+        }
+        return true;
+      }
+      if (row.releasable !== 1 || row.subject !== req.subject || row.bytes !== req.bytes ||
+          (req.month_start_ms !== null && row.month_start_ms !== req.month_start_ms)) return false;
+      if (row.status !== "held") {
+        return req.committed_bytes === 0 ? row.status === "released" : row.status !== "released";
+      }
+      if (req.committed_bytes > 0) {
+        this.ctx.storage.sql.exec(
+          "UPDATE account_state SET used_bytes = used_bytes + ? WHERE id = 1 AND month_start_ms = ?",
+          req.committed_bytes, row.month_start_ms
+        );
+      }
+      this.ctx.storage.sql.exec(
+        "UPDATE reservations SET status = ?, next_attempt_ms = ? WHERE reservation_id = ?",
+        req.committed_bytes > 0 ? "pending" : "released",
+        req.committed_bytes > 0 ? nowMs + this.settleDelayMs : null,
+        row.reservation_id
+      );
+      return true;
+    });
+    if (done) await this.scheduleNextAlarm();
+    return done;
   }
 
   private async settleRows(rows: ReservationRow[]): Promise<{ ok: boolean; settled: number; conflict: number }> {
@@ -1293,7 +1371,7 @@ export class AccountDurableObject extends DurableObject<Env> {
 
     if (stale) {
       const pending = this.ctx.storage.sql
-        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM reservations WHERE status = 'pending'")
+        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM reservations WHERE status IN ('pending', 'held')")
         .one().c;
       const conflict = this.ctx.storage.sql
         .exec<{ c: number }>("SELECT COUNT(*) AS c FROM reservations WHERE status = 'conflict'")
@@ -1320,7 +1398,7 @@ export class AccountDurableObject extends DurableObject<Env> {
 
     await this.scheduleNextAlarm();
     const pendingCount = this.ctx.storage.sql
-      .exec<{ c: number }>("SELECT COUNT(*) AS c FROM reservations WHERE status = 'pending'")
+      .exec<{ c: number }>("SELECT COUNT(*) AS c FROM reservations WHERE status IN ('pending', 'held')")
       .one().c;
     const conflictCount = this.ctx.storage.sql
       .exec<{ c: number }>("SELECT COUNT(*) AS c FROM reservations WHERE status = 'conflict'")
@@ -1336,7 +1414,7 @@ export class AccountDurableObject extends DurableObject<Env> {
     const nowMs = Date.now();
     this.ctx.storage.sql.exec(
       `DELETE FROM reservations
-       WHERE status = 'settled'
+       WHERE status IN ('settled', 'released')
          AND (
            (expires_at_ms IS NOT NULL AND expires_at_ms <= ? AND created_at_ms <= ?)
            OR (expires_at_ms IS NULL AND created_at_ms <= ?)
@@ -1370,6 +1448,7 @@ export class AccountDurableObject extends DurableObject<Env> {
           );
         }
       });
+      await this.scheduleNextAlarm();
       await this.settleRows(due);
     }
 

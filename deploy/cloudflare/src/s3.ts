@@ -136,34 +136,40 @@ export class S3Client {
     return `${this.cfg.keyPrefix}/${mailboxId}/transfers/${transferId}/chunks/${index}`;
   }
 
-  async presignPut(key: string, ttlSec: number, nowMs = Date.now()): Promise<PresignedURL> {
-    return this.presign("PUT", key, ttlSec, nowMs);
+  async presignPut(key: string, ttlSec: number, nowMs = Date.now(), contentLength?: number): Promise<PresignedURL> {
+    return this.presign("PUT", key, ttlSec, nowMs, contentLength);
   }
 
   async presignGet(key: string, ttlSec: number, nowMs = Date.now()): Promise<PresignedURL> {
     return this.presign("GET", key, ttlSec, nowMs);
   }
 
-  private async presign(method: "PUT" | "GET", key: string, ttlSec: number, nowMs: number): Promise<PresignedURL> {
+  private async presign(
+    method: "PUT" | "GET", key: string, ttlSec: number, nowMs: number, contentLength?: number
+  ): Promise<PresignedURL> {
     const expSec = Math.max(1, Math.min(Math.floor(ttlSec || this.cfg.presignTtlSec), this.cfg.presignTtlSec, MAX_PRESIGN_TTL_SEC));
     const { amzDate, dateStamp } = formatAmzDate(nowMs);
     const scope = `${dateStamp}/${this.cfg.region}/s3/aws4_request`;
     const { scheme, host, canonicalUri } = this.objectAddress(this.publicEndpointUrl, key);
+    const signedHeaders = contentLength === undefined ? "host" : "content-length;host";
+    const canonicalHeaders = contentLength === undefined
+      ? `host:${host}\n`
+      : `content-length:${contentLength}\nhost:${host}\n`;
 
     const queryPairs: Array<[string, string]> = [
       ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
       ["X-Amz-Credential", `${this.cfg.accessKeyId}/${scope}`],
       ["X-Amz-Date", amzDate],
       ["X-Amz-Expires", String(expSec)],
-      ["X-Amz-SignedHeaders", "host"],
+      ["X-Amz-SignedHeaders", signedHeaders],
     ];
     const canonicalQuery = buildCanonicalQuery(queryPairs);
     const canonicalRequest = [
       method,
       canonicalUri,
       canonicalQuery,
-      `host:${host}\n`,
-      "host",
+      canonicalHeaders,
+      signedHeaders,
       UNSIGNED_PAYLOAD,
     ].join("\n");
 
