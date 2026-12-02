@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { DurableObject } from "cloudflare:workers";
-import { isPubKeyAllowed, parseAllowedPubKeys, RESERVATION_CANCEL_HEADER, reserveCloudTransfer } from "./auth";
+import {
+  extractBearerToken,
+  OWNER_VERIFIED_HEADER,
+  RESERVATION_CANCEL_HEADER,
+  reserveCloudTransfer,
+  verifyOwnerAuthRequest,
+} from "./auth";
 import {
   base64UrlDecode,
   base64UrlEncode,
@@ -18,7 +24,6 @@ import {
   MIN_CHUNK_SIZE,
   newBitmap,
   NONCE_REPLAY_WINDOW_MS,
-  normalizeRelayOrigin,
   setBit,
   sha256,
   SINGLE_CHUNK_THRESHOLD,
@@ -28,7 +33,6 @@ import {
   validHex64,
   validMailboxId,
   validTransferId,
-  verifyOwnerAuth,
   VERSION,
 } from "./crypto";
 import { timeRelayStep } from "./latency";
@@ -55,6 +59,15 @@ const MAX_INLINE_UPLOAD_URLS = 16;
 const OFFICIAL_RELAY_ORIGIN = "https://relay.uniclipboard.app";
 const FALLBACK_UPLOAD_BUDGET = 4 * (MAX_CHUNK_SIZE + GCM_TAG_SIZE);
 const FALLBACK_CLEANUP_RETRY_MS = 60_000;
+const FALLBACK_CLEANUP_BACKOFF_MS = [
+  60_000, // 1m
+  5 * 60_000, // 5m
+  30 * 60_000, // 30m
+  2 * 60 * 60_000, // 2h
+  6 * 60 * 60_000, // 6h
+] as const;
+const FALLBACK_CLEANUP_MAX_ATTEMPTS = 10;
+const FALLBACK_CLEANUP_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 const FALLBACK_CLEANUP_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const RESERVED_UPLOAD_CLEANUP_GRACE_MS = 60_000;
 const NOTIFICATION_RETRY_MS = 1_000;
@@ -62,9 +75,11 @@ const MAX_NOTIFICATION_RETRY_MS = 30_000;
 const MAX_INLINE_CIPHERTEXT_BYTES = 64 * 1024;
 const MAX_MAILBOX_INLINE_BYTES = 1024 * 1024;
 const RESERVED_QUOTA_RETRY_MS = 1_000;
-const MAX_RESERVED_QUOTA_RETRY_MS = 60_000;
+const MAX_RESERVED_QUOTA_RETRY_MS = 30 * 60_000;
 const MAX_PRE_CANCELS_PER_SENDER = 128;
 const MAX_PRE_CANCELS_PER_MAILBOX = 4096;
+const NONCE_PRUNE_INTERVAL_MS = 60_000;
+const NONCE_PRUNE_WRITE_THRESHOLD = 32;
 const INLINE_CONTENT_TYPE = "application/vnd.unic.relay-inline-v1";
 const INLINE_CAP_HEADER = "X-Unic-Relay-Inline-Max-Bytes";
 const INLINE_SUB_HEADER = "X-Unic-Relay-Subscription-ID";
@@ -101,7 +116,13 @@ type CommittedChunk = { size: number; key: string; etag: string; fallback?: true
 type FallbackChunk = { size: number; key: string; fallback: true };
 type InlineChunkMeta = { size: number; inline: true };
 type ChunkSizes = Record<string, number | CommittedChunk | FallbackChunk | InlineChunkMeta>;
-type FallbackCleanupRow = { object_key: string; storage_profile: string; deadline_ms: number };
+type FallbackCleanupRow = {
+  object_key: string;
+  storage_profile: string;
+  deadline_ms: number;
+  attempt_count: number;
+  created_at_ms: number;
+};
 type DownloadGrant = PresignedURL & { size: number };
 
 type ReservedTransfer = {
@@ -119,6 +140,7 @@ type ReservedTransfer = {
   terminal: number;
   next_attempt_ms: number | null;
   retry_delay_ms: number;
+  retry_count: number;
 };
 
 function isInlineChunkMeta(chunk: ChunkSizes[string] | undefined): chunk is InlineChunkMeta {
@@ -182,6 +204,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
   private readonly deletingTransfers = new Set<string>();
   private readonly fallbackWrites = new Set<string>();
   private fallbackUploadBytes = 0;
+  private nonceWritesSincePrune = 0;
+  private lastNoncePruneMs = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -236,7 +260,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
         object_key TEXT PRIMARY KEY,
         storage_profile TEXT NOT NULL,
         next_attempt_ms INTEGER NOT NULL,
-        deadline_ms INTEGER NOT NULL
+        deadline_ms INTEGER NOT NULL,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS fallback_cleanup_due ON fallback_cleanup (next_attempt_ms);
       CREATE TABLE IF NOT EXISTS transfer_reservations (
@@ -269,7 +295,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
         committed_bytes INTEGER,
         terminal INTEGER NOT NULL DEFAULT 0,
         next_attempt_ms INTEGER,
-        retry_delay_ms INTEGER NOT NULL DEFAULT ${RESERVED_QUOTA_RETRY_MS}
+        retry_delay_ms INTEGER NOT NULL DEFAULT ${RESERVED_QUOTA_RETRY_MS},
+        retry_count INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS reserved_cancellations (
         sender_hash TEXT NOT NULL,
@@ -310,6 +337,29 @@ export class MailboxDurableObject extends DurableObject<Env> {
     this.ctx.storage.sql.exec(
       "CREATE INDEX IF NOT EXISTS transfer_reservation_expiry ON transfer_reservations (expires_at_ms)"
     );
+
+    const fcCols = this.ctx.storage.sql
+      .exec<{ name: string }>("PRAGMA table_info(fallback_cleanup)")
+      .toArray();
+    if (!fcCols.some((c) => c.name === "attempt_count")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE fallback_cleanup ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0"
+      );
+    }
+    if (!fcCols.some((c) => c.name === "created_at_ms")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE fallback_cleanup ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0"
+      );
+    }
+
+    const rtCols = this.ctx.storage.sql
+      .exec<{ name: string }>("PRAGMA table_info(reserved_transfers)")
+      .toArray();
+    if (!rtCols.some((c) => c.name === "retry_count")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE reserved_transfers ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"
+      );
+    }
   }
 
   private getS3ClientForProfile(profile: StorageProfile): S3Client | null {
@@ -538,6 +588,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
   private sweepExpired(mailboxId: string | null, nowMs: number): Promise<void> {
     this.ctx.storage.sql.exec("DELETE FROM nonces WHERE expires_at_ms <= ?", nowMs);
+    this.nonceWritesSincePrune = 0;
+    this.lastNoncePruneMs = nowMs;
     this.sweepExpiredReservations(nowMs);
     const expiredTransfers = this.ctx.storage.sql
       .exec<TransferRow>(
@@ -567,39 +619,102 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
   private queueObjectCleanup(key: string, profile: StorageProfile, due: number, deadline: number): void {
     this.ctx.storage.sql.exec(
-      "INSERT OR REPLACE INTO fallback_cleanup VALUES (?, ?, ?, ?)", key, profile, due, deadline
+      `INSERT OR REPLACE INTO fallback_cleanup (
+         object_key, storage_profile, next_attempt_ms, deadline_ms, attempt_count, created_at_ms
+       ) VALUES (?, ?, ?, ?, 0, ?)`,
+      key,
+      profile,
+      due,
+      deadline,
+      due
     );
   }
 
   private async reconcileFallbackCleanup(nowMs: number): Promise<void> {
     const due = this.ctx.storage.sql.exec<FallbackCleanupRow>(
-      `SELECT object_key, storage_profile, deadline_ms FROM fallback_cleanup
+      `SELECT object_key, storage_profile, deadline_ms, attempt_count, created_at_ms FROM fallback_cleanup
        WHERE next_attempt_ms <= ? ORDER BY next_attempt_ms LIMIT 32`,
       nowMs
     ).toArray();
     if (due.length === 0) return;
     this.ctx.storage.transactionSync(() => {
-      for (const { object_key } of due) {
+      for (const { object_key, attempt_count } of due) {
+        if (this.fallbackWrites.has(object_key)) {
+          this.ctx.storage.sql.exec(
+            "UPDATE fallback_cleanup SET next_attempt_ms = ? WHERE object_key = ?",
+            nowMs + FALLBACK_CLEANUP_RETRY_MS,
+            object_key
+          );
+          continue;
+        }
+        const delayMs = FALLBACK_CLEANUP_BACKOFF_MS[Math.min(attempt_count, FALLBACK_CLEANUP_BACKOFF_MS.length - 1)];
         this.ctx.storage.sql.exec(
-          "UPDATE fallback_cleanup SET next_attempt_ms = ? WHERE object_key = ?",
-          nowMs + FALLBACK_CLEANUP_RETRY_MS,
+          "UPDATE fallback_cleanup SET next_attempt_ms = ?, attempt_count = ? WHERE object_key = ?",
+          nowMs + delayMs,
+          attempt_count + 1,
           object_key
         );
       }
     });
     await this.scheduleNextAlarm();
-    await Promise.all(due.map(async ({ object_key: key, storage_profile, deadline_ms }) => {
+    await Promise.all(due.map(async ({ object_key: key, storage_profile, deadline_ms, attempt_count, created_at_ms }) => {
       if (this.fallbackWrites.has(key)) return;
+      const nextAttempt = attempt_count + 1;
       const profile = parseStorageProfile(storage_profile);
       const s3 = hasS3Profile(this.env, profile) ? this.getS3ClientForProfile(profile) : null;
-      if (!s3) return;
+      if (!s3) {
+        this.clearFallbackCleanup(key);
+        console.warn(JSON.stringify({
+          relay_step: "fallback_cleanup_abandoned",
+          reason: "storage_profile_unconfigured",
+          storage_profile: profile,
+          attempt_count: nextAttempt,
+        }));
+        return;
+      }
+      const expiredByAge = created_at_ms > 0 && nowMs - created_at_ms >= FALLBACK_CLEANUP_MAX_AGE_MS;
+      const exceededRetries = nextAttempt >= FALLBACK_CLEANUP_MAX_ATTEMPTS;
       try {
         // A missing object can still appear after the storage request timed out.
-        if (nowMs < deadline_ms && !await s3.headObject(key)) return;
+        if (nowMs < deadline_ms && !await s3.headObject(key)) {
+          if (exceededRetries || expiredByAge) {
+            this.clearFallbackCleanup(key);
+            console.warn(JSON.stringify({
+              relay_step: "fallback_cleanup_abandoned",
+              reason: "max_retries_or_age_exceeded",
+              storage_profile: profile,
+              attempt_count: nextAttempt,
+            }));
+          }
+          return;
+        }
         await s3.deleteObject(key);
         this.clearFallbackCleanup(key);
-      } catch {
-        // Keep the durable record for the next alarm.
+      } catch (err) {
+        const isNotFound =
+          (err instanceof S3Error && err.status === 404) ||
+          (err instanceof Error && /NoSuchKey/i.test(err.message));
+        if (isNotFound) {
+          this.clearFallbackCleanup(key);
+          console.warn(JSON.stringify({
+            relay_step: "fallback_cleanup_terminal",
+            reason: "not_found",
+            storage_profile: profile,
+            attempt_count: nextAttempt,
+          }));
+          return;
+        }
+        if (exceededRetries || expiredByAge) {
+          this.clearFallbackCleanup(key);
+          console.warn(JSON.stringify({
+            relay_step: "fallback_cleanup_abandoned",
+            reason: "max_retries_or_age_exceeded",
+            storage_profile: profile,
+            attempt_count: nextAttempt,
+          }));
+          return;
+        }
+        // Keep the durable record with exponential backoff for the next alarm.
       }
     }));
   }
@@ -636,10 +751,14 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const reserved = this.getReservedTransfer(id);
     if (!reserved || reserved.next_attempt_ms === null || reserved.committed_bytes === null) return true;
     const ns = this.env.ACCOUNT_DO;
+    const nextRetryCount = reserved.retry_count + 1;
+    const nextDelayMs = Math.min(reserved.retry_delay_ms * 2, MAX_RESERVED_QUOTA_RETRY_MS);
     this.ctx.storage.sql.exec(
-      "UPDATE reserved_transfers SET next_attempt_ms = ?, retry_delay_ms = ? WHERE transfer_id = ?",
+      "UPDATE reserved_transfers SET next_attempt_ms = ?, retry_delay_ms = ?, retry_count = ? WHERE transfer_id = ?",
       Date.now() + reserved.retry_delay_ms,
-      Math.min(reserved.retry_delay_ms * 2, MAX_RESERVED_QUOTA_RETRY_MS), id
+      nextDelayMs,
+      nextRetryCount,
+      id
     );
     try {
       // Arm recovery before crossing the Durable Object boundary.
@@ -652,13 +771,25 @@ export class MailboxDurableObject extends DurableObject<Env> {
         month_start_ms: reserved.month_start_ms,
         expires_at_ms: reserved.expires_at_ms,
       });
-      if (!done) return false;
+      if (!done) {
+        console.warn(JSON.stringify({
+          relay_step: "reserved_quota_retry",
+          retry_count: nextRetryCount,
+          next_delay_ms: reserved.retry_delay_ms,
+        }));
+        return false;
+      }
       this.ctx.storage.sql.exec(
         "UPDATE reserved_transfers SET next_attempt_ms = NULL WHERE transfer_id = ? AND reservation_id = ?",
         id, reserved.reservation_id
       );
       return true;
     } catch {
+      console.warn(JSON.stringify({
+        relay_step: "reserved_quota_retry",
+        retry_count: nextRetryCount,
+        next_delay_ms: reserved.retry_delay_ms,
+      }));
       return false;
     }
   }
@@ -764,66 +895,48 @@ export class MailboxDurableObject extends DurableObject<Env> {
     await this.scheduleNextAlarm();
   }
 
-  private resolveOrigin(request: Request): string {
-    const configured = (this.env.RELAY_ORIGIN ?? "").trim();
-    if (configured) {
-      return normalizeRelayOrigin(configured) ?? configured;
-    }
-    const url = new URL(request.url);
-    const proto =
-      request.headers.get("X-Forwarded-Proto")?.toLowerCase() === "https"
-        ? "https"
-        : url.protocol.replace(/:$/, "");
-    return normalizeRelayOrigin(`${proto}://${url.host}`) ?? `${proto}://${url.host}`;
-  }
-
   private async verifyOwner(request: Request, mailboxId: string, body: Uint8Array): Promise<Response | null> {
-    const pubKey = request.headers.get("X-Unic-PubKey") ?? "";
-    const timestamp = request.headers.get("X-Unic-Timestamp") ?? request.headers.get("X-Unic-TS") ?? "";
     const nonce = request.headers.get("X-Unic-Nonce") ?? "";
-    const sig = request.headers.get("X-Unic-Sig") ?? "";
-
-    const allowed = parseAllowedPubKeys(this.env.RELAY_ALLOWED_PUBKEYS);
-    if (!isPubKeyAllowed(pubKey, allowed)) {
-      return jsonErr(403, "forbidden");
-    }
-
-    const url = new URL(request.url);
-    const pathAndQuery = url.pathname + url.search;
     const nowMs = Date.now();
-    const verifiedPk = await verifyOwnerAuth(
-      this.resolveOrigin(request),
-      mailboxId,
-      request.method,
-      pathAndQuery,
-      body,
-      { pubKey, timestamp, nonce, sig },
-      nowMs
-    );
-    if (!verifiedPk) {
-      return jsonErr(401, "unauthorized");
+    // Edge Worker strips client X-Internal-* headers and sets OWNER_VERIFIED_HEADER after stateless Ed25519 verification.
+    // Re-verify if called directly without the trusted edge marker.
+    if (request.headers.get(OWNER_VERIFIED_HEADER) !== "1" || nonce.length < 8 || nonce.length > 128) {
+      const authErr = await verifyOwnerAuthRequest(request, mailboxId, body, this.env, nowMs);
+      if (authErr) return authErr;
     }
 
-    this.ctx.storage.sql.exec("DELETE FROM nonces WHERE expires_at_ms <= ?", nowMs);
-    const dup = this.ctx.storage.sql.exec<{ nonce: string }>("SELECT nonce FROM nonces WHERE nonce = ?", nonce).toArray();
-    if (dup.length > 0) {
+    const inserted = this.ctx.storage.sql
+      .exec<{ nonce: string }>(
+        `INSERT INTO nonces (nonce, expires_at_ms) VALUES (?, ?)
+         ON CONFLICT(nonce) DO UPDATE SET expires_at_ms = excluded.expires_at_ms
+         WHERE nonces.expires_at_ms <= ?
+         RETURNING nonce`,
+        nonce,
+        nowMs + NONCE_REPLAY_WINDOW_MS,
+        nowMs
+      )
+      .toArray();
+    if (inserted.length === 0) {
       return jsonErr(401, "unauthorized");
     }
-    this.ctx.storage.sql.exec(
-      "INSERT INTO nonces (nonce, expires_at_ms) VALUES (?, ?)",
-      nonce,
-      nowMs + NONCE_REPLAY_WINDOW_MS
-    );
+    if (this.lastNoncePruneMs === 0) {
+      this.lastNoncePruneMs = nowMs;
+    }
+    this.nonceWritesSincePrune++;
+    if (
+      this.nonceWritesSincePrune >= NONCE_PRUNE_WRITE_THRESHOLD ||
+      nowMs - this.lastNoncePruneMs >= NONCE_PRUNE_INTERVAL_MS
+    ) {
+      this.ctx.storage.sql.exec("DELETE FROM nonces WHERE expires_at_ms <= ?", nowMs);
+      this.nonceWritesSincePrune = 0;
+      this.lastNoncePruneMs = nowMs;
+    }
     await this.scheduleNextAlarm();
     return null;
   }
 
   private bearerToken(request: Request): string | null {
-    const auth = (request.headers.get("Authorization") ?? "").trim();
-    if (!auth.startsWith("Bearer ")) return null;
-    const token = auth.slice("Bearer ".length).trim();
-    if (token.length < 16 || token.length > 256) return null;
-    return token;
+    return extractBearerToken(request);
   }
 
   private readSender(tokenHash: string): SenderRow | null {

@@ -9,11 +9,21 @@
  * - Zero logging, transmission, or persistence of raw secrets
  */
 
-import { base64UrlDecode, base64UrlEncode, bytesToHex, sha256, timingSafeEqualBytes, utf8Bytes } from "./crypto";
+import {
+  base64UrlDecode,
+  base64UrlEncode,
+  bytesToHex,
+  normalizeRelayOrigin,
+  sha256,
+  timingSafeEqualBytes,
+  utf8Bytes,
+  verifyOwnerAuth,
+} from "./crypto";
 import { timeRelayStep } from "./latency";
 
 export const ACCESS_KEY_HEADER = "X-Unic-Relay-Key";
 export const RESERVATION_CANCEL_HEADER = "X-Unic-Relay-Reservation-Cancel";
+export const OWNER_VERIFIED_HEADER = "X-Internal-Owner-Verified";
 
 const DEFAULT_CLOUD_VERIFY_CACHE_TTL_SEC = 60;
 const NEGATIVE_CLOUD_VERIFY_CACHE_TTL_SEC = 10;
@@ -384,4 +394,59 @@ export function isPubKeyAllowed(pubKey: string, allowed: Set<string> | null): bo
     return true;
   }
   return allowed.has(pubKey);
+}
+
+export function extractBearerToken(request: Request): string | null {
+  const auth = (request.headers.get("Authorization") ?? "").trim();
+  if (!auth.startsWith("Bearer ")) return null;
+  const token = auth.slice("Bearer ".length).trim();
+  if (token.length < 16 || token.length > 256) return null;
+  return token;
+}
+
+export function resolveRelayOrigin(request: Request, env: { RELAY_ORIGIN?: string }): string {
+  const configured = (env.RELAY_ORIGIN ?? "").trim();
+  if (configured) {
+    return normalizeRelayOrigin(configured) ?? configured;
+  }
+  const url = new URL(request.url);
+  const proto =
+    request.headers.get("X-Forwarded-Proto")?.toLowerCase() === "https"
+      ? "https"
+      : url.protocol.replace(/:$/, "");
+  return normalizeRelayOrigin(`${proto}://${url.host}`) ?? `${proto}://${url.host}`;
+}
+
+export async function verifyOwnerAuthRequest(
+  request: Request,
+  mailboxId: string,
+  body: Uint8Array,
+  env: Pick<AuthEnv, "RELAY_ALLOWED_PUBKEYS"> & { RELAY_ORIGIN?: string },
+  nowMs = Date.now()
+): Promise<Response | null> {
+  const pubKey = request.headers.get("X-Unic-PubKey") ?? "";
+  const timestamp = request.headers.get("X-Unic-Timestamp") ?? request.headers.get("X-Unic-TS") ?? "";
+  const nonce = request.headers.get("X-Unic-Nonce") ?? "";
+  const sig = request.headers.get("X-Unic-Sig") ?? "";
+
+  const allowed = parseAllowedPubKeys(env.RELAY_ALLOWED_PUBKEYS);
+  if (!isPubKeyAllowed(pubKey, allowed)) {
+    return Response.json({ error: "forbidden" }, { status: 403 });
+  }
+
+  const url = new URL(request.url);
+  const pathAndQuery = url.pathname + url.search;
+  const verifiedPk = await verifyOwnerAuth(
+    resolveRelayOrigin(request, env),
+    mailboxId,
+    request.method,
+    pathAndQuery,
+    body,
+    { pubKey, timestamp, nonce, sig },
+    nowMs
+  );
+  if (!verifiedPk) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+  return null;
 }
