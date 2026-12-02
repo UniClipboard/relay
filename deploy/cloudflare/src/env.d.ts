@@ -14,6 +14,7 @@ interface Env {
   CLOUD_PROJECTION_SECRET?: string;
   CLOUD_SETTLE_URL?: string;
   QUOTA_SETTLE_DELAY_MS?: string;
+  AUTHORITY_CACHE_TTL_SEC?: string;
 
   S3_ENDPOINT?: string;
   S3_PUBLIC_ENDPOINT?: string;

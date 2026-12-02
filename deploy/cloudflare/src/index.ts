@@ -2,15 +2,18 @@
 
 import {
   ACCESS_KEY_HEADER,
-  RESERVATION_CANCEL_HEADER,
   type AuthEnv,
   clearCloudVerifyCache,
+  extractBearerToken,
   isAuthorityManaged,
+  OWNER_VERIFIED_HEADER,
+  RESERVATION_CANCEL_HEADER,
   verifyCloudAccessKey,
   verifyLocalAccessKey,
+  verifyOwnerAuthRequest,
   verifyProjectionAuth,
 } from "./auth";
-import { validMailboxId } from "./crypto";
+import { MAX_CHUNKS, validHex64, validMailboxId, validTransferId } from "./crypto";
 import {
   type AccountProjectionEvent,
   type AuthorityStateSnapshot,
@@ -32,25 +35,198 @@ export {
 type RelayEnv = Env & AuthEnv;
 
 const MAX_PROJECTION_BODY_BYTES = 1024 * 1024;
-const AUTHORITY_CACHE_TTL_MS = 5_000;
+const DEFAULT_AUTHORITY_CACHE_TTL_SEC = 60;
+const HOT_PATH_AUTHORITY_CACHE_TTL_MS = 10_000;
 const DRAIN_CONCURRENCY = 20;
 const FIXED_INLINE_MAX_BYTES = 64 * 1024;
 
-let authorityCache: { state: AuthorityStateSnapshot; expiresAtMs: number } | null = null;
+let authorityCache: { state: AuthorityStateSnapshot; fetchedAtMs: number } | null = null;
 
 export function clearAuthorityCache(): void {
   authorityCache = null;
 }
 
-async function getAuthorityState(env: RelayEnv, bypassCache: boolean): Promise<AuthorityStateSnapshot> {
-  const stub = env.AUTHORITY_DO!.get(env.AUTHORITY_DO!.idFromName("global"));
+function authorityStableCacheTtlMs(env: RelayEnv): number {
+  const raw = env.AUTHORITY_CACHE_TTL_SEC?.trim();
+  if (!raw) return DEFAULT_AUTHORITY_CACHE_TTL_SEC * 1000;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed * 1000 : DEFAULT_AUTHORITY_CACHE_TTL_SEC * 1000;
+}
+
+interface AuthorityLookupOptions {
+  hotPath: boolean;
+  requireRelayMode?: boolean;
+  requireLocalAuth?: boolean;
+}
+
+async function getAuthorityState(
+  env: RelayEnv,
+  options: AuthorityLookupOptions
+): Promise<AuthorityStateSnapshot> {
   const nowMs = Date.now();
-  if (!bypassCache && authorityCache && nowMs < authorityCache.expiresAtMs) {
+  const stableTtlMs = authorityStableCacheTtlMs(env);
+  const ttlMs = options.hotPath ? Math.min(stableTtlMs, HOT_PATH_AUTHORITY_CACHE_TTL_MS) : stableTtlMs;
+
+  if (
+    authorityCache &&
+    authorityCache.state.mode !== "paused" &&
+    nowMs - authorityCache.fetchedAtMs < ttlMs &&
+    (!options.requireRelayMode || authorityCache.state.mode === "relay") &&
+    (!options.requireLocalAuth || authorityCache.state.auth_source === "local")
+  ) {
     return authorityCache.state;
   }
+
+  const stub = env.AUTHORITY_DO!.get(env.AUTHORITY_DO!.idFromName("global"));
   const state = await stub.getState();
-  authorityCache = { state, expiresAtMs: nowMs + AUTHORITY_CACHE_TTL_MS };
+  // Never cache transitional paused (draining) state so cutover/rollback 503 & activation take effect immediately.
+  authorityCache = state.mode === "paused" ? null : { state, fetchedAtMs: nowMs };
   return state;
+}
+
+async function readLimitedBytes(
+  body: ReadableStream<Uint8Array> | null,
+  limit: number
+): Promise<Uint8Array | null> {
+  if (!body) return new Uint8Array(0);
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+function parseEdgeChunkIndex(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const idx = Number.parseInt(raw, 10);
+  if (idx < 0 || idx >= MAX_CHUNKS) return null;
+  return idx;
+}
+
+type EdgeOwnerAuthOutcome =
+  | { error: Response }
+  | { verified: boolean; bufferedBody?: Uint8Array };
+
+async function verifyEdgeOwnerAuth(
+  request: Request,
+  rawParts: string[],
+  env: RelayEnv,
+  reservationCancel: string | null
+): Promise<EdgeOwnerAuthOutcome> {
+  const mailboxId = rawParts[0];
+  const method = request.method;
+
+  let bodyLimit: number | null = null;
+  let emptyBodyErr = false;
+  let needsOwnerAuth = false;
+
+  if (rawParts.length === 3 && rawParts[1] === "senders") {
+    if (method === "PUT" || method === "DELETE") {
+      if (!validHex64(rawParts[2])) {
+        return { error: Response.json({ error: "invalid_token_hash" }, { status: 400 }) };
+      }
+      needsOwnerAuth = true;
+      bodyLimit = method === "PUT" ? 4096 : 1024;
+    }
+  } else if (rawParts.length === 2 && rawParts[1] === "events") {
+    if (method === "GET") {
+      needsOwnerAuth = true;
+    } else if (method === "DELETE") {
+      needsOwnerAuth = true;
+      bodyLimit = 1024;
+    }
+  } else if (rawParts.length === 4 && rawParts[1] === "notifications" && rawParts[3] === "ack") {
+    if (method === "POST") {
+      if (!/^[0-9a-f]{32}$/.test(rawParts[2])) {
+        return { error: Response.json({ error: "invalid_notification_id" }, { status: 400 }) };
+      }
+      needsOwnerAuth = true;
+      bodyLimit = 0;
+      emptyBodyErr = true;
+    }
+  } else if (rawParts.length === 2 && rawParts[1] === "transfers") {
+    if (method === "GET") {
+      needsOwnerAuth = true;
+    }
+  } else if (rawParts.length === 5 && rawParts[1] === "transfers" && rawParts[3] === "chunks") {
+    if (method === "GET") {
+      if (!validTransferId(rawParts[2])) {
+        return { error: Response.json({ error: "invalid_transfer_id" }, { status: 400 }) };
+      }
+      if (parseEdgeChunkIndex(rawParts[4]) === null) {
+        return { error: Response.json({ error: "invalid_chunk_index" }, { status: 400 }) };
+      }
+      needsOwnerAuth = true;
+    }
+  } else if (rawParts.length === 4 && rawParts[1] === "transfers" && rawParts[3] === "ack") {
+    if (method === "POST") {
+      if (!validTransferId(rawParts[2])) {
+        return { error: Response.json({ error: "invalid_transfer_id" }, { status: 400 }) };
+      }
+      needsOwnerAuth = true;
+      bodyLimit = 1024;
+    }
+  } else if (rawParts.length === 3 && rawParts[1] === "transfers") {
+    if (method === "DELETE") {
+      if (!validTransferId(rawParts[2])) {
+        return { error: Response.json({ error: "invalid_transfer_id" }, { status: 400 }) };
+      }
+      if (!extractBearerToken(request)) {
+        if (reservationCancel === "1") {
+          return { error: Response.json({ error: "unauthorized" }, { status: 401 }) };
+        }
+        needsOwnerAuth = true;
+      }
+    }
+  }
+
+  if (!needsOwnerAuth) {
+    return { verified: false };
+  }
+
+  let bodyBytes: Uint8Array;
+  let bufferedBody: Uint8Array | undefined;
+  if (bodyLimit !== null) {
+    const read = await readLimitedBytes(request.body, bodyLimit);
+    if (read === null) {
+      return {
+        error: emptyBodyErr
+          ? Response.json({ error: "expected_empty_body" }, { status: 400 })
+          : Response.json({ error: "body_too_large" }, { status: 413 }),
+      };
+    }
+    bodyBytes = read;
+    bufferedBody = read;
+  } else {
+    bodyBytes = new Uint8Array(0);
+  }
+
+  const authErr = await verifyOwnerAuthRequest(request, mailboxId, bodyBytes, env);
+  if (authErr) {
+    return { error: authErr };
+  }
+
+  return { verified: true, bufferedBody };
 }
 
 async function readJsonBody(request: Request, maxBytes: number): Promise<unknown | Response> {
@@ -451,7 +627,11 @@ export default {
 
       const authorityManaged = isAuthorityManaged(env);
       const authority = authorityManaged
-        ? await getAuthorityState(env, isCreateTransfer || reservationCancel !== null)
+        ? await getAuthorityState(env, {
+            hotPath: isCreateTransfer || reservationCancel !== null,
+            requireRelayMode: isReservedCreate,
+            requireLocalAuth: reservationCancel !== null,
+          })
         : null;
 
       if (reservationCancel !== null) {
@@ -511,12 +691,21 @@ export default {
         return Response.json({ error: "invalid_path" }, { status: 400 });
       }
 
+      // Stateless edge Owner Auth verification: reject invalid/expired/mismatched requests with 0 DO calls.
+      const edgeOwnerAuth = await verifyEdgeOwnerAuth(request, rawParts, env, reservationCancel);
+      if ("error" in edgeOwnerAuth) {
+        return edgeOwnerAuth.error;
+      }
+
       // Strip any client-supplied X-Internal-* headers before attaching trusted routing metadata.
       const forwardedHeaders = new Headers(request.headers);
       for (const headerName of Array.from(forwardedHeaders.keys())) {
         if (headerName.toLowerCase().startsWith("x-internal-")) {
           forwardedHeaders.delete(headerName);
         }
+      }
+      if (edgeOwnerAuth.verified) {
+        forwardedHeaders.set(OWNER_VERIFIED_HEADER, "1");
       }
 
       const cfCountry = (request as Request & { cf?: { country?: string } }).cf?.country?.toUpperCase();
@@ -558,7 +747,14 @@ export default {
 
       const mailboxId = rawParts[0];
       const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(mailboxId));
-      const forwardedRequest = new Request(request, { headers: forwardedHeaders });
+      const forwardedRequest =
+        edgeOwnerAuth.bufferedBody !== undefined
+          ? new Request(request.url, {
+              method: request.method,
+              headers: forwardedHeaders,
+              body: edgeOwnerAuth.bufferedBody.byteLength > 0 ? edgeOwnerAuth.bufferedBody : undefined,
+            })
+          : new Request(request, { headers: forwardedHeaders });
       const resp = await stub.fetch(forwardedRequest);
       if (resp.status === 503 && authorityManaged) {
         clearAuthorityCache();

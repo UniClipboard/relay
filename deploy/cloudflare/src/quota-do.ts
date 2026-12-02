@@ -5,7 +5,7 @@ import { type AccessKeyResult, cloudFetcher, resolveCloudSettleUrl } from "./aut
 
 const DEFAULT_SETTLE_DELAY_MS = 1_000;
 const INITIAL_SETTLE_RETRY_MS = 1_000;
-const MAX_SETTLE_RETRY_MS = 300_000;
+const MAX_SETTLE_RETRY_MS = 30 * 60_000;
 const SETTLE_BATCH_SIZE = 50;
 const SETTLE_TIMEOUT_MS = 5_000;
 const SETTLED_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
@@ -151,6 +151,7 @@ type ReservationRow = {
   created_at_ms: number;
   next_attempt_ms: number | null;
   retry_delay_ms: number;
+  retry_count: number;
   expires_at_ms: number | null;
   releasable: number;
 };
@@ -924,6 +925,7 @@ export class AccountDurableObject extends DurableObject<Env> {
           created_at_ms INTEGER NOT NULL,
           next_attempt_ms INTEGER,
           retry_delay_ms INTEGER NOT NULL,
+          retry_count INTEGER NOT NULL DEFAULT 0,
           expires_at_ms INTEGER,
           releasable INTEGER NOT NULL DEFAULT 0
         );
@@ -952,6 +954,9 @@ export class AccountDurableObject extends DurableObject<Env> {
       }
       if (!resCols.some((c) => c.name === "releasable")) {
         this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN releasable INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!resCols.some((c) => c.name === "retry_count")) {
+        this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0");
       }
       this.ctx.storage.sql.exec(
         "CREATE INDEX IF NOT EXISTS reservations_held ON reservations (month_start_ms) WHERE status = 'held'"
@@ -1426,7 +1431,7 @@ export class AccountDurableObject extends DurableObject<Env> {
 
     const due = this.ctx.storage.sql
       .exec<ReservationRow>(
-        `SELECT reservation_id, subject, month_start_ms, bytes, status, created_at_ms, next_attempt_ms, retry_delay_ms
+        `SELECT reservation_id, subject, month_start_ms, bytes, status, created_at_ms, next_attempt_ms, retry_delay_ms, retry_count
          FROM reservations
          WHERE status = 'pending' AND next_attempt_ms IS NOT NULL AND next_attempt_ms <= ?
          ORDER BY created_at_ms ASC
@@ -1437,19 +1442,33 @@ export class AccountDurableObject extends DurableObject<Env> {
       .toArray();
 
     if (due.length > 0) {
+      let maxRetryCount = 0;
+      let maxDelayMs = 0;
       this.ctx.storage.transactionSync(() => {
         for (const row of due) {
           const nextDelay = Math.min(row.retry_delay_ms * 2, MAX_SETTLE_RETRY_MS);
+          const nextCount = row.retry_count + 1;
+          if (nextCount > maxRetryCount) maxRetryCount = nextCount;
+          if (row.retry_delay_ms > maxDelayMs) maxDelayMs = row.retry_delay_ms;
           this.ctx.storage.sql.exec(
-            "UPDATE reservations SET next_attempt_ms = ?, retry_delay_ms = ? WHERE reservation_id = ? AND status = 'pending'",
+            "UPDATE reservations SET next_attempt_ms = ?, retry_delay_ms = ?, retry_count = ? WHERE reservation_id = ? AND status = 'pending'",
             nowMs + row.retry_delay_ms,
             nextDelay,
+            nextCount,
             row.reservation_id
           );
         }
       });
       await this.scheduleNextAlarm();
-      await this.settleRows(due);
+      const res = await this.settleRows(due);
+      if (!res.ok) {
+        console.warn(JSON.stringify({
+          relay_step: "quota_settle_retry",
+          pending_batch: due.length,
+          max_retry_count: maxRetryCount,
+          max_delay_ms: maxDelayMs,
+        }));
+      }
     }
 
     await this.scheduleNextAlarm();
