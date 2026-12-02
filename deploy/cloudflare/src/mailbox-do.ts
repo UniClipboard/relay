@@ -51,7 +51,6 @@ const DEFAULT_MAX_TTL_SEC = 1800;
 const DEFAULT_MAX_SENDERS = 64;
 const DEFAULT_MAX_TRANSFERS = 32;
 const DEFAULT_EVENT_BUFFER = 128;
-const DEFAULT_KEEPALIVE_MS = 25_000;
 const MAX_INLINE_UPLOAD_URLS = 16;
 const OFFICIAL_RELAY_ORIGIN = "https://relay.uniclipboard.app";
 const FALLBACK_UPLOAD_BUDGET = 4 * (MAX_CHUNK_SIZE + GCM_TAG_SIZE);
@@ -72,7 +71,7 @@ const INLINE_SUB_HEADER = "X-Unic-Relay-Subscription-ID";
 // An empty base64url availability bitmap contains only A characters.
 const HAS_AVAILABLE_CHUNKS = "t.available_b64 GLOB '*[^A]*'";
 
-interface SSEEvent {
+interface RelayEvent {
   id?: string;
   event: string;
   transfer_id: string;
@@ -82,6 +81,7 @@ interface SSEEvent {
   expires_at_ms?: number;
   notification_id?: string;
   inline_chunk_b64?: string;
+  download_grant?: DownloadGrant;
 }
 
 type TransferRow = {
@@ -170,24 +170,22 @@ type PendingNotification = {
   expires_at_ms: number;
 };
 
-interface Subscriber {
-  send: (chunk: Uint8Array) => void;
-  isAlive: () => boolean;
+interface WsAttachment {
+  subId?: string;
   inline: boolean;
+  notifications: boolean;
 }
 
 export class MailboxDurableObject extends DurableObject<Env> {
-  private readonly subscribers = new Set<Subscriber>();
-  private readonly subscriptions = new Map<string, () => void>();
   // Serialize fallback and commit per chunk. Track storage mutations for cleanup.
   private readonly chunkOperations = new Map<string, Map<number, Promise<void> | null>>();
   private readonly deletingTransfers = new Set<string>();
   private readonly fallbackWrites = new Set<string>();
   private fallbackUploadBytes = 0;
-  private readonly notificationSubscribers = new Set<Subscriber>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
     });
@@ -422,18 +420,39 @@ export class MailboxDurableObject extends DurableObject<Env> {
     return this.cfgInt(this.env.HYPER_MAX_TRANSFERS, DEFAULT_MAX_TRANSFERS);
   }
 
-  private get keepaliveMs(): number {
-    return this.cfgInt(this.env.HYPER_KEEPALIVE_MS, DEFAULT_KEEPALIVE_MS);
+  private activeWebSockets(): WebSocket[] {
+    return this.ctx.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN);
+  }
+
+  private notificationWebSockets(): WebSocket[] {
+    return this.activeWebSockets().filter((ws) => {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      return Boolean(att?.notifications);
+    });
+  }
+
+  private sendWsFrame(ws: WebSocket, frame: string): boolean {
+    try {
+      ws.send(frame);
+      return true;
+    } catch {
+      try {
+        ws.close(1011, "send_failed");
+      } catch {
+        // Already closed.
+      }
+      return false;
+    }
   }
 
   private canDeliverInlineNow(): boolean {
-    if (this.subscribers.size === 0) return false;
-    let hasLegacy = false;
-    for (const sub of Array.from(this.subscribers)) {
-      if (!sub.isAlive()) continue;
-      if (!sub.inline) hasLegacy = true;
+    const sockets = this.activeWebSockets();
+    if (sockets.length === 0) return false;
+    for (const ws of sockets) {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      if (!att?.inline) return false;
     }
-    return this.subscribers.size > 0 && !hasLegacy;
+    return true;
   }
 
   private get presignTtlSec(): number {
@@ -487,7 +506,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       "SELECT MIN(expires_at_ms) AS m FROM reserved_cancellations"
     ).one().m;
     if (preCancelDue !== null) candidates.push(preCancelDue);
-    if (this.notificationSubscribers.size > 0) {
+    if (this.notificationWebSockets().length > 0) {
       const { m } = this.ctx.storage.sql.exec<{ m: number | null }>(
         `SELECT MIN(n.next_attempt_ms) AS m FROM notifications n
          JOIN transfers_v2 t ON t.transfer_id = n.transfer_id
@@ -714,7 +733,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     const nowMs = Date.now();
-    if (this.notificationSubscribers.size > 0) {
+    const notifSockets = this.notificationWebSockets();
+    if (notifSockets.length > 0) {
       for (const pending of this.pendingNotifications(nowMs, nowMs)) {
         const delay = Math.min(pending.retry_delay_ms * 2, MAX_NOTIFICATION_RETRY_MS);
         this.ctx.storage.sql.exec(
@@ -723,8 +743,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
           delay,
           pending.notification_id
         );
-        const frame = sseFrame(this.notificationEvent(pending));
-        for (const sub of this.notificationSubscribers) sub.send(frame);
+        const frame = wsFrame(this.notificationEvent(pending));
+        for (const ws of notifSockets) this.sendWsFrame(ws, frame);
         console.info({
           relay_step: "notification_retry",
           interval_ms: nowMs - pending.next_attempt_ms + pending.retry_delay_ms,
@@ -840,7 +860,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     ).toArray();
   }
 
-  private notificationEvent(pending: PendingNotification): SSEEvent {
+  private notificationEvent(pending: PendingNotification): RelayEvent {
     return {
       event: "chunk_ready",
       transfer_id: pending.transfer_id,
@@ -851,7 +871,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     };
   }
 
-  private recordEvent(evt: Omit<SSEEvent, "id">): SSEEvent {
+  private recordEvent(evt: Omit<RelayEvent, "id">): RelayEvent {
     const inserted = this.ctx.storage.sql
       .exec<{ id: number }>(
         "INSERT INTO events (event, payload_json) VALUES (?, ?) RETURNING id",
@@ -865,33 +885,41 @@ export class MailboxDurableObject extends DurableObject<Env> {
   }
 
   private broadcastEvent(
-    evt: SSEEvent,
+    evt: RelayEvent,
     downloadGrant?: DownloadGrant,
-    notification?: Pick<SSEEvent, "notification_id" | "envelope">,
+    notification?: Pick<RelayEvent, "notification_id" | "envelope">,
     inlineChunkB64?: string
   ): void {
-    if (this.subscribers.size === 0) return;
+    const sockets = this.activeWebSockets();
+    if (sockets.length === 0) return;
 
-    // Only streams that passed owner authentication receive the live frame.
-    const liveEvent = downloadGrant && downloadGrant.expires_at_ms > Date.now()
+    // Only connections that passed owner authentication receive live frames.
+    const liveEvent: RelayEvent = downloadGrant && downloadGrant.expires_at_ms > Date.now()
       ? { ...evt, download_grant: downloadGrant }
       : evt;
-    const baseFrame = sseFrame(liveEvent);
-    const baseNotificationFrame = notification && this.notificationSubscribers.size > 0
-      ? sseFrame({ ...liveEvent, ...notification })
-      : baseFrame;
-    const inlineFrame = inlineChunkB64
-      ? sseFrame({ ...liveEvent, inline_chunk_b64: inlineChunkB64 })
-      : baseFrame;
-    const inlineNotificationFrame = inlineChunkB64 && notification && this.notificationSubscribers.size > 0
-      ? sseFrame({ ...liveEvent, ...notification, inline_chunk_b64: inlineChunkB64 })
-      : baseNotificationFrame;
-    for (const sub of this.subscribers) {
-      const hasNotif = this.notificationSubscribers.has(sub);
-      if (sub.inline && inlineChunkB64) {
-        sub.send(hasNotif ? inlineNotificationFrame : inlineFrame);
+    const baseFrame = wsFrame(liveEvent);
+    let baseNotificationFrame: string | null = null;
+    let inlineFrame: string | null = null;
+    let inlineNotificationFrame: string | null = null;
+
+    for (const ws of sockets) {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      const isInline = Boolean(att?.inline);
+      const hasNotif = Boolean(att?.notifications) && Boolean(notification);
+
+      if (isInline && inlineChunkB64) {
+        if (hasNotif) {
+          inlineNotificationFrame ??= wsFrame({ ...liveEvent, ...notification, inline_chunk_b64: inlineChunkB64 });
+          this.sendWsFrame(ws, inlineNotificationFrame);
+        } else {
+          inlineFrame ??= wsFrame({ ...liveEvent, inline_chunk_b64: inlineChunkB64 });
+          this.sendWsFrame(ws, inlineFrame);
+        }
+      } else if (hasNotif) {
+        baseNotificationFrame ??= wsFrame({ ...liveEvent, ...notification });
+        this.sendWsFrame(ws, baseNotificationFrame);
       } else {
-        sub.send(hasNotif ? baseNotificationFrame : baseFrame);
+        this.sendWsFrame(ws, baseFrame);
       }
     }
   }
@@ -948,6 +976,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
   override async fetch(request: Request): Promise<Response> {
     const resp = await this.routeRequest(request);
+    if (resp.status === 101 && resp.webSocket) {
+      return resp;
+    }
     const headers = new Headers(resp.headers);
     headers.set(INLINE_CAP_HEADER, String(MAX_INLINE_CIPHERTEXT_BYTES));
     return new Response(resp.body, {
@@ -1872,7 +1903,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       const committing = snapshotting.then(async (snapshot) => {
         // Sign before re-reading the transfer so the state update and live publication stay synchronous.
         const signAtMs = Date.now();
-        const canSendGrant = tr.total_chunks === 1 && index === 0 && this.subscribers.size > 0 &&
+        const canSendGrant = tr.total_chunks === 1 && index === 0 && this.activeWebSockets().length > 0 &&
           tr.expires_at_ms - signAtMs >= 1000;
         const downloadGrant = canSendGrant
           ? await this.presignDownload(s3, snapshot, tr.expires_at_ms, signAtMs).catch(() => undefined)
@@ -1943,10 +1974,11 @@ export class MailboxDurableObject extends DurableObject<Env> {
           notification_id: notificationId,
           envelope: JSON.parse(latest.envelope_json) as Envelope,
         } : undefined);
+        const notifCount = this.notificationWebSockets().length;
         if (notificationId) {
-          console.info({ relay_step: "notification_publish", subscriber_count: this.notificationSubscribers.size });
+          console.info({ relay_step: "notification_publish", subscriber_count: notifCount });
         }
-        if (this.notificationSubscribers.size > 0) await this.scheduleNextAlarm();
+        if (notifCount > 0) await this.scheduleNextAlarm();
 
         if (previous && typeof previous !== "number" && "key" in previous && previous.key !== snapshot.key) {
           await s3.deleteObject(previous.key).catch(() => undefined);
@@ -2170,14 +2202,30 @@ export class MailboxDurableObject extends DurableObject<Env> {
       return jsonErr(400, "invalid_subscription_id");
     }
 
-    const closeSub = this.subscriptions.get(subId);
-    if (closeSub) {
-      closeSub();
+    let closedNotif = false;
+    for (const ws of this.ctx.getWebSockets(subId)) {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      if (att?.notifications) closedNotif = true;
+      try {
+        ws.close(1000, "unsubscribed");
+      } catch {
+        // Already closed.
+      }
+    }
+    if (closedNotif) {
+      await this.scheduleNextAlarm();
     }
     return new Response(null, { status: 204 });
   }
 
   private async handleEvents(request: Request, mailboxId: string): Promise<Response> {
+    if (request.headers.get("Upgrade")?.trim().toLowerCase() !== "websocket") {
+      return Response.json(
+        { error: "upgrade_required", message: "SSE is disabled; upgrade to WebSocket" },
+        { status: 426, headers: { Upgrade: "websocket" } }
+      );
+    }
+
     const authErr = await this.verifyOwner(request, mailboxId, new Uint8Array(0));
     if (authErr) return authErr;
 
@@ -2186,7 +2234,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const supportsInline = url.searchParams.get("inline") === "1";
     const subscriptionId = supportsInline ? bytesToHex(crypto.getRandomValues(new Uint8Array(16))) : "";
     let afterId = 0;
-    const rawLastId = (request.headers.get("Last-Event-ID") ?? "").trim();
+    const rawLastId = (request.headers.get("Last-Event-ID") ?? url.searchParams.get("last_event_id") ?? "").trim();
     if (/^\d+$/.test(rawLastId) && Number.isSafeInteger(Number(rawLastId))) {
       afterId = Number.parseInt(rawLastId, 10);
     }
@@ -2198,118 +2246,81 @@ export class MailboxDurableObject extends DurableObject<Env> {
             .toArray()
         : [];
 
-    const keepaliveMs = this.keepaliveMs;
-    let subRef: Subscriber | null = null;
-    let timer: ReturnType<typeof setInterval> | null = null;
-    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    const tags = subscriptionId ? [subscriptionId] : [];
+    this.ctx.acceptWebSocket(server, tags);
+    server.serializeAttachment({
+      ...(subscriptionId ? { subId: subscriptionId } : {}),
+      inline: supportsInline,
+      notifications: supportsNotifications,
+    } satisfies WsAttachment);
 
-    const cleanup = () => {
-      if (timer !== null) {
-        clearInterval(timer);
-        timer = null;
+    for (const row of backlogRows) {
+      const parsed = JSON.parse(row.payload_json) as Omit<RelayEvent, "id">;
+      const ev: RelayEvent = { id: String(row.id), ...parsed };
+      this.sendWsFrame(server, wsFrame(ev));
+    }
+
+    if (supportsNotifications) {
+      const pending = this.pendingNotifications(Date.now());
+      for (const notification of pending) {
+        this.sendWsFrame(server, wsFrame(this.notificationEvent(notification)));
       }
-      if (subscriptionId) {
-        this.subscriptions.delete(subscriptionId);
-      }
-      if (subRef) {
-        this.subscribers.delete(subRef);
-        this.notificationSubscribers.delete(subRef);
-        subRef = null;
-      }
-      if (streamController !== null) {
-        const ctrl = streamController;
-        streamController = null;
-        try {
-          ctrl.close();
-        } catch {
-          // Stream already closed.
-        }
-      }
-    };
-
-    const stream = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        streamController = controller;
-        const sub: Subscriber = {
-          send: (chunk: Uint8Array) => {
-            try {
-              controller.enqueue(chunk);
-            } catch {
-              cleanup();
-            }
-          },
-          isAlive: () => {
-            if (controller.desiredSize === null) {
-              cleanup();
-              return false;
-            }
-            try {
-              controller.enqueue(new Uint8Array(0));
-              return true;
-            } catch {
-              cleanup();
-              return false;
-            }
-          },
-          inline: supportsInline,
-        };
-        subRef = sub;
-        this.subscribers.add(sub);
-        if (subscriptionId) {
-          this.subscriptions.set(subscriptionId, cleanup);
-        }
-        if (request.signal?.aborted) {
-          cleanup();
-          return;
-        }
-        request.signal?.addEventListener("abort", cleanup, { once: true });
-
-        controller.enqueue(utf8Bytes(": connected\n\n"));
-        for (const row of backlogRows) {
-          const parsed = JSON.parse(row.payload_json) as Omit<SSEEvent, "id">;
-          const ev: SSEEvent = { id: String(row.id), ...parsed };
-          controller.enqueue(sseFrame(ev));
-        }
-        if (supportsNotifications) {
-          this.notificationSubscribers.add(sub);
-          const pending = this.pendingNotifications(Date.now());
-          for (const notification of pending) {
-            controller.enqueue(sseFrame(this.notificationEvent(notification)));
-          }
-          console.info({ relay_step: "notification_reoffer", notification_count: pending.length });
-        }
-
-        timer = setInterval(() => {
-          sub.send(utf8Bytes(": keepalive\n\n"));
-        }, keepaliveMs);
-      },
-      cancel: () => {
-        streamController = null;
-        cleanup();
-      },
-    });
-
-    if (supportsNotifications) await this.scheduleNextAlarm();
+      console.info({ relay_step: "notification_reoffer", notification_count: pending.length });
+      await this.scheduleNextAlarm();
+    }
 
     const headers: Record<string, string> = {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-store",
-      Connection: "keep-alive",
+      [INLINE_CAP_HEADER]: String(MAX_INLINE_CIPHERTEXT_BYTES),
     };
     if (subscriptionId) {
       headers[INLINE_SUB_HEADER] = subscriptionId;
     }
 
-    return new Response(stream, {
-      status: 200,
+    return new Response(null, {
+      status: 101,
+      webSocket: client,
       headers,
     });
   }
+
+  override async webSocketMessage(_ws: WebSocket, _message: string | ArrayBuffer): Promise<void> {
+    // "ping" -> "pong" is handled automatically by setWebSocketAutoResponse without waking the DO.
+  }
+
+  override async webSocketClose(ws: WebSocket, code: number, reason: string, _wasClean: boolean): Promise<void> {
+    const att = ws.deserializeAttachment() as WsAttachment | null;
+    try {
+      const safeCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
+      ws.close(safeCode, reason);
+    } catch {
+      // Already closed.
+    }
+    if (att?.notifications && this.notificationWebSockets().length === 0) {
+      await this.scheduleNextAlarm();
+    }
+  }
+
+  override async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
+    const att = ws.deserializeAttachment() as WsAttachment | null;
+    try {
+      ws.close(1011, "websocket_error");
+    } catch {
+      // Already closed.
+    }
+    if (att?.notifications && this.notificationWebSockets().length === 0) {
+      await this.scheduleNextAlarm();
+    }
+  }
 }
 
-function sseFrame(event: SSEEvent): Uint8Array {
-  const id = event.id === undefined ? "" : `id: ${event.id}\n`;
-  return utf8Bytes(`${id}event: ${event.event}\ndata: ${JSON.stringify(event)}\n\n`);
+function wsFrame(event: RelayEvent): string {
+  return JSON.stringify({
+    ...(event.id !== undefined ? { id: event.id } : {}),
+    event: event.event,
+    data: event,
+  });
 }
 
 function parseChunkIndex(raw: string): number | null {

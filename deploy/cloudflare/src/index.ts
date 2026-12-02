@@ -442,6 +442,13 @@ export default {
         (rawParts[1] === "transfers" || isReservedCreate);
       const isEventsStream = request.method === "GET" && rawParts.length === 2 && rawParts[1] === "events";
 
+      if (isEventsStream && request.headers.get("Upgrade")?.trim().toLowerCase() !== "websocket") {
+        return Response.json(
+          { error: "upgrade_required", message: "SSE is disabled; upgrade to WebSocket" },
+          { status: 426, headers: { Upgrade: "websocket" } }
+        );
+      }
+
       const authorityManaged = isAuthorityManaged(env);
       const authority = authorityManaged
         ? await getAuthorityState(env, isCreateTransfer || reservationCancel !== null)
@@ -551,9 +558,7 @@ export default {
 
       const mailboxId = rawParts[0];
       const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(mailboxId));
-      const forwardedRequest = isEventsStream
-        ? new Request(request, { headers: forwardedHeaders, signal: request.signal })
-        : new Request(request, { headers: forwardedHeaders });
+      const forwardedRequest = new Request(request, { headers: forwardedHeaders });
       const resp = await stub.fetch(forwardedRequest);
       if (resp.status === 503 && authorityManaged) {
         clearAuthorityCache();

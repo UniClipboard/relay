@@ -23,6 +23,7 @@ import {
 } from "../src/crypto";
 import worker from "../src/index";
 import { configuredStorageProfiles, loadS3ConfigForProfile, S3Client } from "../src/s3";
+import { acceptTestWebSocket } from "./ws-helper";
 
 const ORIGIN = "http://example.com";
 const OFFICIAL_ORIGIN = "https://relay.uniclipboard.app";
@@ -77,15 +78,6 @@ function withCfCountry(req: Request, country: string): Request {
   return req;
 }
 
-async function readSSEFrame(reader: ReadableStreamDefaultReader<Uint8Array>, includeKeepalives = false): Promise<string> {
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) throw new Error("Expected an SSE frame");
-    const frame = new TextDecoder().decode(value);
-    if (includeKeepalives || frame !== ": keepalive\n\n") return frame;
-  }
-}
-
 type AvailabilityFrame = {
   id?: string;
   event: string;
@@ -96,10 +88,6 @@ type AvailabilityFrame = {
   chunk_index?: number;
   download_grant?: { url: string; size: number };
 };
-
-function availability(frame: string): AvailabilityFrame {
-  return JSON.parse(frame.split("\n").find((line) => line.startsWith("data: "))!.slice(6));
-}
 
 describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
   const mockGlobalObjects = new Map<string, Uint8Array>();
@@ -223,10 +211,13 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       if (relayKey && !headers.has("X-Unic-Relay-Key")) headers.set("X-Unic-Relay-Key", relayKey);
       return worker.fetch(withCfCountry(new Request(`${origin}${path}`, { ...init, headers }), country), authEnv);
     };
-    const ownerRequest = async (method: string, path: string) =>
+    const ownerRequest = async (method: string, path: string, extraHeaders: Record<string, string> = {}) =>
       relay(path, {
         method,
-        headers: await signOwnerHeaders(owner, method, path, new Uint8Array(0), crypto.randomUUID(), OFFICIAL_ORIGIN),
+        headers: {
+          ...(await signOwnerHeaders(owner, method, path, new Uint8Array(0), crypto.randomUUID(), OFFICIAL_ORIGIN)),
+          ...extraHeaders,
+        },
       });
     for (const registered of [token, otherToken]) {
       const senderPath = `${mailbox}/senders/${await tokenHashHex(registered)}`;
@@ -431,22 +422,22 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       total_ciphertext_bytes: ciphertextSize,
       chunk_hashes: [vector.transfer.envelope.chunk_hashes[0]],
     });
-    const stream = await fixture.ownerRequest("GET", `${fixture.mailbox}/events`);
-    expect(stream.status).toBe(200);
-    const reader = stream.body!.getReader();
+    const stream = await fixture.ownerRequest("GET", `${fixture.mailbox}/events`, { Upgrade: "websocket" });
+    expect(stream.status).toBe(101);
+    const ws = acceptTestWebSocket(stream);
     try {
-      expect(await readSSEFrame(reader)).toBe(": connected\n\n");
       expect((await fixture.create()).status).toBe(200);
-      expect(await readSSEFrame(reader)).toContain("event: transfer_announced\n");
+      expect((await ws.nextEvent()).event).toBe("transfer_announced");
       expect((await fixture.upload(fixture.ciphertext.subarray(0, ciphertextSize - 1))).status).toBe(400);
       expect((await fixture.upload()).status).toBe(204);
       expect((await fixture.relay(`${fixture.chunk}/commit`, { method: "POST", headers: fixture.auth })).status).toBe(204);
 
-      const frame = await readSSEFrame(reader);
-      const event = JSON.parse(frame.split("\n")[2].slice("data: ".length)) as {
+      const frame = await ws.nextEvent<{
         event: string;
         download_grant?: { method: string; url: string; size: number };
-      };
+      }>();
+      const event = frame.data;
+      expect(frame.event).toBe("chunk_ready");
       expect(event.event).toBe("chunk_ready");
       expect(event.download_grant?.method).toBe("GET");
       expect(event.download_grant?.size).toBe(ciphertextSize);
@@ -454,7 +445,7 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       expect(download.status).toBe(200);
       expect(new Uint8Array(await download.arrayBuffer())).toEqual(fixture.ciphertext);
     } finally {
-      await reader.cancel();
+      await ws.close();
     }
     expect((await fixture.ownerRequest("POST", `${fixture.transfer}/ack`)).status).toBe(204);
     expect(mockGlobalObjects.size).toBe(0);
@@ -465,16 +456,15 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     const eventsPath = `${fixture.mailbox}/events?notification_ack=1`;
     const commit = (chunk: string) =>
       fixture.relay(`${chunk}/commit`, { method: "POST", headers: fixture.auth });
-    const firstStream = await fixture.ownerRequest("GET", eventsPath);
-    expect(firstStream.status).toBe(200);
-    const firstReader = firstStream.body!.getReader();
+    const firstStream = await fixture.ownerRequest("GET", eventsPath, { Upgrade: "websocket" });
+    expect(firstStream.status).toBe(101);
+    const firstWs = acceptTestWebSocket(firstStream);
     let notificationId: string | undefined;
     try {
-      expect(await readSSEFrame(firstReader)).toBe(": connected\n\n");
       const created = await fixture.create();
       expect(created.status).toBe(200);
       const { upload_urls: uploads } = await created.json<{ upload_urls: Array<{ url: string }> }>();
-      expect(await readSSEFrame(firstReader)).toContain("event: transfer_announced\n");
+      expect((await firstWs.nextEvent()).event).toBe("transfer_announced");
 
       expect((await fixture.upload()).status).toBe(204);
       const directChunk = `${fixture.transfer}/chunks/1`;
@@ -484,7 +474,7 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       });
       expect(directPut.status).toBe(200);
       expect((await commit(directChunk)).status).toBe(204);
-      const ready = availability(await readSSEFrame(firstReader));
+      const ready = (await firstWs.nextEvent<AvailabilityFrame>()).data;
       expect(ready.available_bitmap).toBe("Ag");
       expect(ready.notification_id).toMatch(/^[0-9a-f]{32}$/);
       notificationId = ready.notification_id;
@@ -493,23 +483,22 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       expect(emptyPut.status).toBe(200);
       expect((await commit(directChunk)).status).toBe(400);
     } finally {
-      await firstReader.cancel();
+      await firstWs.close();
     }
 
-    const reconnect = await fixture.ownerRequest("GET", eventsPath);
-    expect(reconnect.status).toBe(200);
-    const reader = reconnect.body!.getReader();
+    const reconnect = await fixture.ownerRequest("GET", eventsPath, { Upgrade: "websocket" });
+    expect(reconnect.status).toBe(101);
+    const ws = acceptTestWebSocket(reconnect);
     try {
-      expect(await readSSEFrame(reader)).toBe(": connected\n\n");
-      expect(await readSSEFrame(reader, true)).toBe(": keepalive\n\n");
+      await ws.expectNoMessage(250);
       expect((await commit(fixture.chunk)).status).toBe(204);
-      const ready = availability(await readSSEFrame(reader));
+      const ready = (await ws.nextEvent<AvailabilityFrame>()).data;
       expect(ready.available_bitmap).toBe("AQ");
       expect(ready.notification_id === notificationId).toBe(true);
       const ack = await fixture.ownerRequest("POST", `${fixture.mailbox}/notifications/${notificationId}/ack`);
       expect(ack.status).toBe(204);
     } finally {
-      await reader.cancel();
+      await ws.close();
     }
     expect((await fixture.ownerRequest("POST", `${fixture.transfer}/ack`)).status).toBe(204);
     expect(mockGlobalObjects.size).toBe(0);
@@ -681,23 +670,28 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     const mailboxPath = `/v1/relay/mailboxes/${mailboxId}`;
     const token = "delivery-token-notification-fixture";
     const senderHeaders = { Authorization: `Bearer ${token}` };
-    const ownerFetch = async (path: string, method = "GET", lastEventID?: string, signer = owner) =>
+    const ownerFetch = async (
+      path: string,
+      method = "GET",
+      lastEventID?: string,
+      signer = owner,
+      extraHeaders: Record<string, string> = {}
+    ) =>
       SELF.fetch(`${ORIGIN}${path}`, {
         method,
         headers: {
           ...await signOwnerHeaders(signer, method, path, new Uint8Array(0), crypto.randomUUID()),
           ...(lastEventID ? { "Last-Event-ID": lastEventID } : {}),
+          ...extraHeaders,
         },
       });
     expect((await ownerFetch(`${mailboxPath}/senders/${await tokenHashHex(token)}`, "PUT")).status).toBe(204);
 
     async function subscribe(supportsNotifications = true, lastEventID?: string) {
       const path = `${mailboxPath}/events${supportsNotifications ? "?notification_ack=1" : ""}`;
-      const response = await ownerFetch(path, "GET", lastEventID);
-      expect(response.status).toBe(200);
-      const reader = response.body!.getReader();
-      expect(await readSSEFrame(reader)).toBe(": connected\n\n");
-      return reader;
+      const response = await ownerFetch(path, "GET", lastEventID, owner, { Upgrade: "websocket" });
+      expect(response.status).toBe(101);
+      return acceptTestWebSocket(response);
     }
 
     async function create(totalChunks = 1, ttlMs = 60_000) {
@@ -744,16 +738,16 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     try {
       const transfer = await fixture.create();
       // The receiver drops the announcement and the first availability frame.
-      await readSSEFrame(receiver);
-      await readSSEFrame(legacy);
+      await receiver.nextEvent();
+      await legacy.nextEvent();
       const commitStarted = Date.now();
       await transfer.commit(0);
-      const first = availability(await readSSEFrame(receiver));
+      const first = (await receiver.nextEvent<AvailabilityFrame>()).data;
       const firstSeen = Date.now();
       expect(first.notification_id).toMatch(/^[0-9a-f]{32}$/);
       expect(first.envelope?.transfer_id).toBe(transfer.envelope.transfer_id);
       expect(first.download_grant?.size).toBe(transfer.ciphertexts[0].length);
-      const legacyFrame = availability(await readSSEFrame(legacy));
+      const legacyFrame = (await legacy.nextEvent<AvailabilityFrame>()).data;
       expect(legacyFrame.notification_id).toBeUndefined();
       expect(legacyFrame.download_grant?.size).toBe(transfer.ciphertexts[0].length);
 
@@ -763,23 +757,23 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       const otherPath = `/v1/relay/mailboxes/${fixture.otherMailboxId}/notifications/${first.notification_id}/ack`;
       expect((await ownerFetch(otherPath, "POST", undefined, fixture.other)).status).toBe(204);
 
-      expect(await readSSEFrame(receiver, true)).toBe(": keepalive\n\n");
-      const retryFrame = await readSSEFrame(receiver);
+      const retryMsg = await receiver.nextEvent<AvailabilityFrame>();
       const retrySeen = Date.now();
-      const retry = availability(retryFrame);
+      const retry = retryMsg.data;
       expect(retry.notification_id).toBe(first.notification_id);
       expect(retry.envelope?.transfer_id).toBe(first.transfer_id);
       expect(retry.available_bitmap).toBe(first.available_bitmap);
-      expect(retryFrame.startsWith("event: chunk_ready\n")).toBe(true);
+      expect(retryMsg.event).toBe("chunk_ready");
+      expect(retryMsg.id).toBeUndefined();
       expect(retry.id).toBeUndefined();
       expect(retry.chunk_index).toBeUndefined();
       expect(retry.download_grant).toBeUndefined();
       expect(retrySeen - firstSeen).toBeGreaterThanOrEqual(750);
       expect(retrySeen - firstSeen).toBeLessThan(3_000);
-      expect(await readSSEFrame(legacy, true)).toBe(": keepalive\n\n");
+      await legacy.expectNoMessage(250);
 
       // Drop the first acknowledgment before it reaches the Worker.
-      const duplicate = availability(await readSSEFrame(receiver));
+      const duplicate = (await receiver.nextEvent<AvailabilityFrame>()).data;
       expect(duplicate.notification_id).toBe(first.notification_id);
       expect((await ownerFetch(ackPath, "POST")).status).toBe(204);
       expect((await ownerFetch(ackPath, "POST")).status).toBe(204);
@@ -790,10 +784,7 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       expect(new Uint8Array(await object.arrayBuffer())).toEqual(transfer.ciphertexts[0]);
 
       // Observe the live stream past the next scheduled retry.
-      const quietUntil = Date.now() + 4_250;
-      while (Date.now() < quietUntil) {
-        expect(await readSSEFrame(receiver, true)).toBe(": keepalive\n\n");
-      }
+      await receiver.expectNoMessage(4_250);
       const receipt = await ownerFetch(`${transfer.path}/ack`, "POST");
       expect(receipt.status).toBe(204);
       expect(mockGlobalObjects.size).toBe(0);
@@ -808,7 +799,7 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
         transfer_receipt_count: 1,
       }));
     } finally {
-      await Promise.all([receiver.cancel(), legacy.cancel()]);
+      await Promise.all([receiver.close(), legacy.close()]);
     }
   }, 15_000);
 
@@ -817,9 +808,9 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     const receiver = await fixture.subscribe();
     try {
       const transfer = await fixture.create();
-      await readSSEFrame(receiver);
+      await receiver.nextEvent();
       await transfer.commit(0);
-      const ready = availability(await readSSEFrame(receiver));
+      const ready = (await receiver.nextEvent<AvailabilityFrame>()).data;
       expect(ready.notification_id).toMatch(/^[0-9a-f]{32}$/);
       expect(ready.download_grant?.size).toBe(transfer.ciphertexts[0].length);
       const download = await fetch(ready.download_grant!.url);
@@ -833,7 +824,7 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
         transfer_receipt_count: 1,
       }));
     } finally {
-      await receiver.cancel();
+      await receiver.close();
     }
   });
 
@@ -844,13 +835,13 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       const transfer = await fixture.create(2, end === "expiry" ? 4_000 : undefined);
       let early: AvailabilityFrame;
       try {
-        await readSSEFrame(firstStream);
+        await firstStream.nextEvent();
         await transfer.commit(1);
-        early = availability(await readSSEFrame(firstStream));
+        early = (await firstStream.nextEvent<AvailabilityFrame>()).data;
         expect(early.notification_id).toMatch(/^[0-9a-f]{32}$/);
         expect(early.download_grant).toBeUndefined();
       } finally {
-        await firstStream.cancel();
+        await firstStream.close();
       }
       await transfer.commit(0);
       const disconnectedAt = Date.now();
@@ -864,7 +855,7 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
 
       const receiver = await fixture.subscribe(true, early.id);
       try {
-        const recovered = availability(await readSSEFrame(receiver));
+        const recovered = (await receiver.nextEvent<AvailabilityFrame>()).data;
         const recoveredAt = Date.now();
         expect(recovered.notification_id).toBe(early.notification_id);
         expect(recovered.envelope?.transfer_id).toBe(transfer.envelope.transfer_id);
@@ -888,9 +879,9 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
         expect(activeNotifications).toBe(0);
         const next = await fixture.subscribe(true, early.id);
         try {
-          expect(await readSSEFrame(next, true)).toBe(": keepalive\n\n");
+          await next.expectNoMessage(250);
         } finally {
-          await next.cancel();
+          await next.close();
         }
         expect(mockGlobalObjects.size).toBe(0);
         console.info("notification_e2e", JSON.stringify({
@@ -898,7 +889,7 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
           recovery_ms: recoveredAt - disconnectedAt,
         }));
       } finally {
-        await receiver.cancel();
+        await receiver.close();
       }
     }, 10_000
   );
@@ -1033,14 +1024,16 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     expect(new URL(created.upload_urls[0].url).origin).toBe(MOCK_S3_ORIGIN);
 
     // 3. Direct PUT both chunks, then verify live commits carry no download grants.
-    const ssePath = `/v1/relay/mailboxes/${mailboxId}/events`;
-    const live = await SELF.fetch(`${ORIGIN}${ssePath}`, {
-      headers: await signOwnerHeaders(owner, "GET", ssePath, new Uint8Array(0), "cf-nonce-sse-live"),
+    const eventsPath = `/v1/relay/mailboxes/${mailboxId}/events`;
+    const live = await SELF.fetch(`${ORIGIN}${eventsPath}`, {
+      headers: {
+        Upgrade: "websocket",
+        ...(await signOwnerHeaders(owner, "GET", eventsPath, new Uint8Array(0), "cf-nonce-ws-live")),
+      },
     });
-    expect(live.status).toBe(200);
-    const liveReader = live.body!.getReader();
+    expect(live.status).toBe(101);
+    const liveWs = acceptTestWebSocket(live);
     try {
-      expect(await readSSEFrame(liveReader)).toBe(": connected\n\n");
       for (let i = 0; i < vector.transfer.ciphertexts_hex.length; i++) {
         const ct = hexToBytes(vector.transfer.ciphertexts_hex[i]);
         const directPut = await fetch(created.upload_urls[i].url, { method: "PUT", body: ct });
@@ -1054,34 +1047,43 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
           }
         );
         expect(commitResp.status).toBe(204);
-        const frame = await readSSEFrame(liveReader);
-        expect(frame.includes("event: chunk_ready\n")).toBe(true);
-        expect(frame.includes(`"chunk_index":${i}`)).toBe(true);
-        expect(frame.includes("download_grant")).toBe(false);
+        const raw = await liveWs.nextRaw();
+        expect(raw.includes('"event":"chunk_ready"')).toBe(true);
+        expect(raw.includes(`"chunk_index":${i}`)).toBe(true);
+        expect(raw.includes("download_grant")).toBe(false);
       }
     } finally {
-      await liveReader.cancel();
+      await liveWs.close();
     }
     expect(mockGlobalObjects.size).toBe(4);
     expect(mockCnObjects.size).toBe(0);
 
-    // 4. Verify SSE Last-Event-ID replays chunk_ready events.
-    const sseHeaders = await signOwnerHeaders(owner, "GET", ssePath, new Uint8Array(0), "cf-nonce-sse-replay");
-    const sseResp = await SELF.fetch(`${ORIGIN}${ssePath}`, {
+    // 4. Verify WebSocket Last-Event-ID replays chunk_ready events.
+    const wsHeaders = await signOwnerHeaders(owner, "GET", eventsPath, new Uint8Array(0), "cf-nonce-ws-replay");
+    const wsResp = await SELF.fetch(`${ORIGIN}${eventsPath}`, {
       method: "GET",
-      headers: { ...sseHeaders, "Last-Event-ID": "1" },
+      headers: { ...wsHeaders, Upgrade: "websocket", "Last-Event-ID": "1" },
     });
-    expect(sseResp.status).toBe(200);
-    const reader = sseResp.body!.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    while (!buf.includes('"chunk_index":1')) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
+    expect(wsResp.status).toBe(101);
+    const replayWs = acceptTestWebSocket(wsResp);
+    try {
+      const replayed: Array<{ event: string; data: { transfer_id?: string; chunk_index?: number } }> = [];
+      for (;;) {
+        const msg = await replayWs.nextEvent<{ transfer_id?: string; chunk_index?: number }>();
+        replayed.push(msg);
+        if (msg.event === "chunk_ready" && msg.data.transfer_id === liveEnv.transfer_id && msg.data.chunk_index === 1) {
+          break;
+        }
+      }
+      expect(
+        replayed.some((m) => m.event === "chunk_ready" && m.data.transfer_id === liveEnv.transfer_id && m.data.chunk_index === 0)
+      ).toBe(true);
+      expect(
+        replayed.some((m) => m.event === "chunk_ready" && m.data.transfer_id === liveEnv.transfer_id && m.data.chunk_index === 1)
+      ).toBe(true);
+    } finally {
+      await replayWs.close();
     }
-    await reader.cancel();
-    expect(buf).toContain("event: chunk_ready");
 
     // 5. Simulate an older transfer that recorded only the size for its first chunk.
     const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(mailboxId));
@@ -1143,17 +1145,19 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
         headers: { ...await signOwnerHeaders(owner, method, path, new Uint8Array(0), crypto.randomUUID()), ...headers },
       });
     expect((await ownerFetch(senderPath, "PUT")).status).toBe(204);
-    expect((await SELF.fetch(`${ORIGIN}${ssePath}`, { headers: senderHeaders })).status).toBe(401);
+    expect((await SELF.fetch(`${ORIGIN}${ssePath}`, { headers: senderHeaders })).status).toBe(426);
+    expect((await SELF.fetch(`${ORIGIN}${ssePath}`, { headers: { ...senderHeaders, Upgrade: "websocket" } })).status).toBe(401);
     expect((await SELF.fetch(`${ORIGIN}${ssePath}`, {
-      headers: await signOwnerHeaders(other, "GET", ssePath, new Uint8Array(0), crypto.randomUUID()),
+      headers: {
+        Upgrade: "websocket",
+        ...(await signOwnerHeaders(other, "GET", ssePath, new Uint8Array(0), crypto.randomUUID())),
+      },
     })).status).toBe(401);
 
-    const live = await ownerFetch(ssePath);
-    expect(live.status).toBe(200);
-    expect(live.headers.get("Cache-Control")).toBe("no-store");
-    const reader = live.body!.getReader();
+    const live = await ownerFetch(ssePath, "GET", { Upgrade: "websocket" });
+    expect(live.status).toBe(101);
+    const ws = acceptTestWebSocket(live);
     try {
-      expect(await readSSEFrame(reader)).toBe(": connected\n\n");
       const ciphertext = hexToBytes(vector.transfer.ciphertexts_hex[0]);
       const now = Date.now();
       const envelope = {
@@ -1176,8 +1180,8 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       }), country), env);
       expect(create.status).toBe(200);
       const { upload_urls: [upload] } = await create.json<{ upload_urls: { url: string }[] }>();
-      const announced = await readSSEFrame(reader);
-      expect(announced.includes("event: transfer_announced\n")).toBe(true);
+      const announced = await ws.nextRaw();
+      expect(announced.includes('"event":"transfer_announced"')).toBe(true);
       expect(announced.includes("download_grant")).toBe(false);
       expect((await fetch(upload.url, { method: "PUT", body: ciphertext })).status).toBe(200);
 
@@ -1196,12 +1200,12 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
         presign.mockRestore();
       }
 
-      const frame = await readSSEFrame(reader);
-      expect(frame.includes("event: chunk_ready\n")).toBe(true);
       type Grant = { method: string; url: string; size: number; expires_at_ms: number };
-      const { download_grant: inline, ...ready } = JSON.parse(frame.split("\n")[2].slice("data: ".length)) as {
+      const frame = await ws.nextEvent<{
         id: string; event: string; transfer_id: string; chunk_index: number; download_grant?: Grant;
-      };
+      }>();
+      expect(frame.event).toBe("chunk_ready");
+      const { download_grant: inline, ...ready } = frame.data;
       expect(ready).toMatchObject({ event: "chunk_ready", transfer_id: envelope.transfer_id, chunk_index: 0 });
       expect(Boolean(inline)).toBe(!failPresign);
 
@@ -1229,15 +1233,14 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
         .one().payload_json);
       const { id, ...baseEvent } = ready;
       expect(stored === JSON.stringify(baseEvent)).toBe(true);
-      const replay = await ownerFetch(ssePath, "GET", { "Last-Event-ID": String(Number(id) - 1) });
-      expect(replay.status).toBe(200);
-      const replayReader = replay.body!.getReader();
+      const replay = await ownerFetch(ssePath, "GET", { Upgrade: "websocket", "Last-Event-ID": String(Number(id) - 1) });
+      expect(replay.status).toBe(101);
+      const replayWs = acceptTestWebSocket(replay);
       try {
-        expect(await readSSEFrame(replayReader)).toBe(": connected\n\n");
-        const replayedFrame = await readSSEFrame(replayReader);
-        expect(replayedFrame === `id: ${id}\nevent: chunk_ready\ndata: ${JSON.stringify(ready)}\n\n`).toBe(true);
+        const replayedFrame = await replayWs.nextRaw();
+        expect(replayedFrame).toBe(JSON.stringify({ id, event: "chunk_ready", data: ready }));
       } finally {
-        await replayReader.cancel();
+        await replayWs.close();
       }
 
       expect((await SELF.fetch(`${ORIGIN}${chunkPath}`, { headers: senderHeaders })).status).toBe(401);
@@ -1247,7 +1250,7 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       if (inlinePath) expect(legacyPath).toBe(inlinePath);
       expect((await ownerFetch(`${transferPath}/ack`, "POST")).status).toBe(204);
     } finally {
-      await reader.cancel();
+      await ws.close();
     }
   });
 

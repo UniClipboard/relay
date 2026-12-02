@@ -18,6 +18,7 @@ import {
   utf8Bytes,
 } from "../src/crypto";
 import worker, { clearAuthorityCache } from "../src/index";
+import { acceptTestWebSocket } from "./ws-helper";
 
 const ORIGIN = "http://example.com";
 const OFFICIAL_ORIGIN = "https://relay.uniclipboard.app";
@@ -54,46 +55,6 @@ async function signOwnerHeaders(
     "X-Unic-Nonce": nonce,
     "X-Unic-Sig": base64UrlEncode(sig),
   };
-}
-
-class SSEFrameReader {
-  private buf = "";
-  private readonly decoder = new TextDecoder();
-  constructor(private readonly reader: ReadableStreamDefaultReader<Uint8Array>) {}
-
-  async nextFrame(): Promise<string> {
-    for (;;) {
-      const idx = this.buf.indexOf("\n\n");
-      if (idx >= 0) {
-        const frame = this.buf.slice(0, idx + 2);
-        this.buf = this.buf.slice(idx + 2);
-        if (frame === ": keepalive\n\n") continue;
-        return frame;
-      }
-      const { value, done } = await this.reader.read();
-      if (done) throw new Error("Expected an SSE frame");
-      this.buf += this.decoder.decode(value, { stream: true });
-    }
-  }
-
-  async cancel(): Promise<void> {
-    await this.reader.cancel();
-  }
-}
-
-async function readSSEFrame(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> {
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) throw new Error("Expected an SSE frame");
-    const frame = new TextDecoder().decode(value);
-    if (frame !== ": keepalive\n\n") return frame;
-  }
-}
-
-function parseSSEData(frame: string): Record<string, unknown> {
-  const line = frame.split("\n").find((l) => l.startsWith("data: "));
-  if (!line) throw new Error(`Missing data line in SSE frame: ${frame}`);
-  return JSON.parse(line.slice(6)) as Record<string, unknown>;
 }
 
 async function makeSingleInlineEnvelope(
@@ -238,14 +199,12 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     expect(await health.json()).toMatchObject({ status: "ok" });
 
     const fx = await setupMailbox();
-    const sse = await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`);
-    expect(sse.status).toBe(200);
-    expect(sse.headers.get(INLINE_CAP_HEADER)).toBe("65536");
-    const reader = sse.body!.getReader();
+    const wsResp = await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" });
+    expect(wsResp.status).toBe(101);
+    expect(wsResp.headers.get(INLINE_CAP_HEADER)).toBe("65536");
+    const ws = acceptTestWebSocket(wsResp);
 
     try {
-      expect(await readSSEFrame(reader)).toBe(": connected\n\n");
-
       // Send an initial transfer so the next transfer gets event id >= 2 for Last-Event-ID replay (afterId > 0).
       const warmupCt = utf8Bytes("warmup-inline-event-id");
       const warmupEnv = await makeSingleInlineEnvelope(warmupCt);
@@ -255,7 +214,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
         body: encodeSingleFrame(warmupEnv, warmupCt),
       });
       expect(warmupRes.status).toBe(200);
-      await readSSEFrame(reader);
+      await ws.nextEvent();
       expect((await fx.ownerCall("POST", `${fx.mbPath}/transfers/${warmupEnv.transfer_id}/ack`)).status).toBe(204);
 
       const ct0 = utf8Bytes("encrypted-short-text-ciphertext-v1");
@@ -281,9 +240,10 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       expect(created.upload_mode).toBe("inline");
       expect(created.upload_urls).toBeUndefined();
 
-      // Live SSE receives transient inline_chunk_b64.
-      const sseFrame = await readSSEFrame(reader);
-      const ev = parseSSEData(sseFrame);
+      // Live WebSocket receives transient inline_chunk_b64.
+      const wsMsg = await ws.nextEvent();
+      const ev = wsMsg.data;
+      expect(wsMsg.event).toBe("transfer_announced");
       expect(ev.event).toBe("transfer_announced");
       expect(ev.transfer_id).toBe(envelope.transfer_id);
       expect(ev.available_bitmap).toBe("AQ");
@@ -301,18 +261,18 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       }
 
       // Last-Event-ID replay must also omit ciphertext.
-      const replaySse = await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, {
+      const replayResp = await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, {
+        Upgrade: "websocket",
         "Last-Event-ID": String(Number(eventId) - 1),
       });
-      const replayReader = new SSEFrameReader(replaySse.body!.getReader());
+      const replayWs = acceptTestWebSocket(replayResp);
       try {
-        expect(await replayReader.nextFrame()).toBe(": connected\n\n");
-        const replayEv = parseSSEData(await replayReader.nextFrame());
+        const replayEv = (await replayWs.nextEvent()).data;
         expect(replayEv.transfer_id).toBe(envelope.transfer_id);
         expect(replayEv.available_bitmap).toBe("AQ");
         expect(replayEv.inline_chunk_b64).toBeUndefined();
       } finally {
-        await replayReader.cancel();
+        await replayWs.close();
       }
 
       // Inline transfers reject S3 upload-url / commit / fallback-upload with 409.
@@ -344,15 +304,13 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       expect(remaining).toEqual({ transfers: 0, inline: 0 });
       expect(s3Counts).toEqual({ put: 0, head: 0, get: 0, del: 0 });
     } finally {
-      await reader.cancel();
+      await ws.close();
     }
   });
 
   it("supports disconnected catch-up after inline commit via GET /transfers and Accept: application/octet-stream GET /chunks/0 with zero S3 calls", async () => {
     const fx = await setupMailbox();
-    const sse = await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`);
-    const reader = sse.body!.getReader();
-    expect(await readSSEFrame(reader)).toBe(": connected\n\n");
+    const ws = acceptTestWebSocket(await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" }));
 
     const ct0 = utf8Bytes("catch-up-inline-ciphertext-payload");
     const envelope = await makeSingleInlineEnvelope(ct0);
@@ -367,8 +325,8 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     expect(createRes.status).toBe(200);
     expect((await createRes.json<{ upload_mode: string }>()).upload_mode).toBe("inline");
 
-    // Simulate receiver disconnecting right after commit (missed SSE or disconnected before processing).
-    await reader.cancel();
+    // Simulate receiver disconnecting right after commit (missed WS frame or disconnected before processing).
+    await ws.close();
 
     // Catch-up list returns metadata + available_bitmap: "AQ" without inlining ciphertext.
     const listRes = await fx.ownerCall("GET", `${fx.mbPath}/transfers`);
@@ -405,11 +363,11 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     expect(s3Counts).toEqual({ put: 0, head: 0, get: 0, del: 0 });
   });
 
-  it("downgrades to presigned S3 when receiver is offline, legacy SSE is present, SSE disconnects before commit, or 1 MiB budget is full", async () => {
+  it("downgrades to presigned S3 when receiver is offline, legacy WS is present, WS disconnects before commit, or 1 MiB budget is full", async () => {
     const fx = await setupMailbox();
     const ct0 = utf8Bytes("downgrade-ciphertext-sample");
 
-    // 1. Offline receiver (no live SSE subscriber) -> presigned.
+    // 1. Offline receiver (no live WS subscriber) -> presigned.
     const envOffline = await makeSingleInlineEnvelope(ct0);
     const rOffline = await fx.call(`${fx.mbPath}/transfers`, {
       method: "POST",
@@ -423,12 +381,8 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     expect((await fx.ownerCall("DELETE", `${fx.mbPath}/transfers/${envOffline.transfer_id}`)).status).toBe(204);
 
     // 2. Mixed subscribers (one inline=1 + one legacy without inline=1) -> presigned.
-    const inlineSub = await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`);
-    const inlineReader = inlineSub.body!.getReader();
-    const legacySub = await fx.ownerCall("GET", `${fx.mbPath}/events`);
-    const legacyReader = legacySub.body!.getReader();
-    expect(await readSSEFrame(inlineReader)).toBe(": connected\n\n");
-    expect(await readSSEFrame(legacyReader)).toBe(": connected\n\n");
+    const inlineWs = acceptTestWebSocket(await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" }));
+    const legacyWs = acceptTestWebSocket(await fx.ownerCall("GET", `${fx.mbPath}/events`, { Upgrade: "websocket" }));
 
     const envMixed = await makeSingleInlineEnvelope(ct0);
     const rMixed = await fx.call(`${fx.mbPath}/transfers`, {
@@ -441,9 +395,9 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     expect((await fx.ownerCall("DELETE", `${fx.mbPath}/transfers/${envMixed.transfer_id}`)).status).toBe(204);
 
     // 3. Disconnect legacy subscriber -> now ONLY inline=1 is live, so inline succeeds; then disconnect inline=1 -> back to presigned!
-    await legacyReader.cancel();
-    // Drain the queued announcement from inlineReader.
-    await readSSEFrame(inlineReader);
+    await legacyWs.close();
+    // Drain the queued announcement from inlineWs.
+    await inlineWs.nextEvent();
     const envOnline = await makeSingleInlineEnvelope(ct0);
     const rOnline = await fx.call(`${fx.mbPath}/transfers`, {
       method: "POST",
@@ -452,10 +406,10 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     });
     expect(rOnline.status).toBe(200);
     expect((await rOnline.json<{ upload_mode: string }>()).upload_mode).toBe("inline");
-    await readSSEFrame(inlineReader);
+    await inlineWs.nextEvent();
     expect((await fx.ownerCall("POST", `${fx.mbPath}/transfers/${envOnline.transfer_id}/ack`)).status).toBe(204);
 
-    await inlineReader.cancel();
+    await inlineWs.close();
     const envAfterDisconnect = await makeSingleInlineEnvelope(ct0);
     const rAfterDisconnect = await fx.call(`${fx.mbPath}/transfers`, {
       method: "POST",
@@ -466,33 +420,26 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     expect((await rAfterDisconnect.json<{ upload_mode: string }>()).upload_mode).toBe("presigned");
     expect((await fx.ownerCall("DELETE", `${fx.mbPath}/transfers/${envAfterDisconnect.transfer_id}`)).status).toBe(204);
 
-    // 3b. Outer Worker request.signal abort must propagate through index.ts (signal: request.signal) to MAILBOX_DO cleanup.
-    const sseAbort = new AbortController();
-    const abortedSub = await fx.call(`${fx.mbPath}/events?inline=1`, {
-      method: "GET",
-      headers: await signOwnerHeaders(fx.owner, "GET", `${fx.mbPath}/events?inline=1`),
-      signal: sseAbort.signal,
-    });
-    const abortedReader = abortedSub.body!.getReader();
-    expect(await readSSEFrame(abortedReader)).toBe(": connected\n\n");
-    sseAbort.abort();
-    await scheduler.wait(0);
-    const envAfterAbort = await makeSingleInlineEnvelope(ct0);
-    const rAfterAbort = await fx.call(`${fx.mbPath}/transfers`, {
+    // 3b. Client close with 1001 going_away cleans up WebSocket hibernation state and downgrades to presigned.
+    const goingAwayWs = acceptTestWebSocket(
+      await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" })
+    );
+    await goingAwayWs.close(1001, "going_away");
+    const envAfterClose = await makeSingleInlineEnvelope(ct0);
+    const rAfterClose = await fx.call(`${fx.mbPath}/transfers`, {
       method: "POST",
       headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": INLINE_CONTENT_TYPE },
-      body: encodeSingleFrame(envAfterAbort, ct0),
+      body: encodeSingleFrame(envAfterClose, ct0),
     });
-    expect(rAfterAbort.status).toBe(200);
-    expect((await rAfterAbort.json<{ upload_mode: string }>()).upload_mode).toBe("presigned");
-    expect((await fx.ownerCall("DELETE", `${fx.mbPath}/transfers/${envAfterAbort.transfer_id}`)).status).toBe(204);
-    await abortedReader.cancel();
+    expect(rAfterClose.status).toBe(200);
+    expect((await rAfterClose.json<{ upload_mode: string }>()).upload_mode).toBe("presigned");
+    expect((await fx.ownerCall("DELETE", `${fx.mbPath}/transfers/${envAfterClose.transfer_id}`)).status).toBe(204);
 
     // 4. Per-mailbox 1 MiB inline budget -> 17th 64 KiB transfer downgrades to presigned!
     const fxBudget = await setupMailbox();
-    const subBudget = await fxBudget.ownerCall("GET", `${fxBudget.mbPath}/events?inline=1`);
-    const readerBudget = subBudget.body!.getReader();
-    expect(await readSSEFrame(readerBudget)).toBe(": connected\n\n");
+    const wsBudget = acceptTestWebSocket(
+      await fxBudget.ownerCall("GET", `${fxBudget.mbPath}/events?inline=1`, { Upgrade: "websocket" })
+    );
     try {
       const chunk64k = new Uint8Array(64 * 1024).fill(0x5a);
       for (let i = 0; i < 16; i++) {
@@ -504,7 +451,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
         });
         expect(resI.status).toBe(200);
         expect((await resI.json<{ upload_mode: string }>()).upload_mode).toBe("inline");
-        await readSSEFrame(readerBudget);
+        await wsBudget.nextEvent();
       }
       const env17 = await makeSingleInlineEnvelope(chunk64k);
       const res17 = await fxBudget.call(`${fxBudget.mbPath}/transfers`, {
@@ -515,7 +462,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       expect(res17.status).toBe(200);
       expect((await res17.json<{ upload_mode: string }>()).upload_mode).toBe("presigned");
     } finally {
-      await readerBudget.cancel();
+      await wsBudget.close();
     }
   });
 
@@ -567,9 +514,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     expect((await internal("/_internal/authority/activate", "POST", { target_mode: "relay", authority_epoch: 1 })).status).toBe(200);
 
     const fx = await setupMailbox(localEnv, OFFICIAL_ORIGIN, rawKey);
-    const sse = await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`);
-    const reader = sse.body!.getReader();
-    expect(await readSSEFrame(reader)).toBe(": connected\n\n");
+    const ws = acceptTestWebSocket(await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" }));
 
     const acctStub = env.ACCOUNT_DO.get(env.ACCOUNT_DO.idFromName(subject));
     const readUsedBytes = async () =>
@@ -664,17 +609,15 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       expect(await readUsedBytes()).toBe(ct0.byteLength);
       expect(s3Counts).toEqual({ put: 0, head: 0, get: 0, del: 0 });
     } finally {
-      await reader.cancel();
+      await ws.close();
     }
   });
 
-  it("falls back to presigned S3 at commit instant when SSE disconnects while transfer creation is in flight before commit", async () => {
+  it("falls back to presigned S3 at commit instant when WS disconnects while transfer creation is in flight before commit", async () => {
     const fx = await setupMailbox();
-    const sse = await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`);
-    const reader = sse.body!.getReader();
-    expect(await readSSEFrame(reader)).toBe(": connected\n\n");
+    const ws = acceptTestWebSocket(await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" }));
 
-    const ct0 = utf8Bytes("sse-dropped-before-commit");
+    const ct0 = utf8Bytes("ws-dropped-before-commit");
     const envelope = await makeSingleInlineEnvelope(ct0);
     const frame = encodeSingleFrame(envelope, ct0);
     const split = Math.floor(frame.byteLength / 2);
@@ -700,7 +643,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     });
 
     await firstHalfSent;
-    await reader.cancel();
+    await ws.close();
     sendSecondHalf();
 
     const createRes = await pendingCreate;
@@ -713,9 +656,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
 
   it("deletes inline_chunks on sender DELETE and TTL Alarm expiration with zero S3 delete calls", async () => {
     const fx = await setupMailbox();
-    const sse = await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`);
-    const reader = sse.body!.getReader();
-    expect(await readSSEFrame(reader)).toBe(": connected\n\n");
+    const ws = acceptTestWebSocket(await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" }));
 
     try {
       const ct1 = utf8Bytes("cancel-me-inline");
@@ -726,7 +667,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
         body: encodeSingleFrame(env1, ct1),
       });
       expect(r1.status).toBe(200);
-      await readSSEFrame(reader);
+      await ws.nextEvent();
 
       expect(
         (await fx.call(`${fx.mbPath}/transfers/${env1.transfer_id}`, {
@@ -743,7 +684,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
         body: encodeSingleFrame(env2, ct2),
       });
       expect(r2.status).toBe(200);
-      await readSSEFrame(reader);
+      await ws.nextEvent();
 
       await runInDurableObject(fx.stub, (_inst, state) => {
         state.storage.sql.exec("UPDATE transfers_v2 SET expires_at_ms = ? WHERE transfer_id = ?", Date.now() - 1, env2.transfer_id);
@@ -757,7 +698,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       expect(counts).toEqual({ transfers: 0, inline: 0 });
       expect(s3Counts).toEqual({ put: 0, head: 0, get: 0, del: 0 });
     } finally {
-      await reader.cancel();
+      await ws.close();
     }
   });
 
@@ -766,29 +707,26 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     const otherOwner = await generateOwner();
     const eventsPath = `${fx.mbPath}/events`;
 
-    // Legacy SSE without ?inline=1 does not advertise a subscription ID.
-    const legacyResp = await fx.ownerCall("GET", eventsPath);
-    expect(legacyResp.status).toBe(200);
+    // Legacy WS without ?inline=1 does not advertise a subscription ID.
+    const legacyResp = await fx.ownerCall("GET", eventsPath, { Upgrade: "websocket" });
+    expect(legacyResp.status).toBe(101);
     expect(legacyResp.headers.get(INLINE_SUB_HEADER)).toBeNull();
-    const legacyReader = legacyResp.body!.getReader();
-    expect(await readSSEFrame(legacyReader)).toBe(": connected\n\n");
-    await legacyReader.cancel();
+    const legacyWs = acceptTestWebSocket(legacyResp);
+    await legacyWs.close();
 
-    // Two concurrent inline=1 SSE subscriptions on the same mailbox receive distinct 128-bit IDs.
-    const subRespA = await fx.ownerCall("GET", `${eventsPath}?inline=1`);
-    const subRespB = await fx.ownerCall("GET", `${eventsPath}?inline=1`);
-    expect(subRespA.status).toBe(200);
-    expect(subRespB.status).toBe(200);
+    // Two concurrent inline=1 WS subscriptions on the same mailbox receive distinct 128-bit IDs.
+    const subRespA = await fx.ownerCall("GET", `${eventsPath}?inline=1`, { Upgrade: "websocket" });
+    const subRespB = await fx.ownerCall("GET", `${eventsPath}?inline=1`, { Upgrade: "websocket" });
+    expect(subRespA.status).toBe(101);
+    expect(subRespB.status).toBe(101);
     const subIdA = subRespA.headers.get(INLINE_SUB_HEADER) ?? "";
     const subIdB = subRespB.headers.get(INLINE_SUB_HEADER) ?? "";
     expect(subIdA).toMatch(/^[0-9a-f]{32}$/);
     expect(subIdB).toMatch(/^[0-9a-f]{32}$/);
     expect(subIdA).not.toBe(subIdB);
 
-    const readerA = subRespA.body!.getReader();
-    const readerB = subRespB.body!.getReader();
-    expect(await readSSEFrame(readerA)).toBe(": connected\n\n");
-    expect(await readSSEFrame(readerB)).toBe(": connected\n\n");
+    const wsA = acceptTestWebSocket(subRespA);
+    const wsB = acceptTestWebSocket(subRespB);
 
     const delWithOwner = async (signer: { priv: CryptoKey; pub: Uint8Array }, bodyBytes: Uint8Array) =>
       fx.call(eventsPath, {
@@ -817,9 +755,9 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       expect((await delWithOwner(fx.owner, utf8Bytes(badBody))).status).toBe(400);
     }
 
-    // Exact DELETE for subIdA returns 204, terminates readerA, and keeps subIdB alive for inline commits.
+    // Exact DELETE for subIdA returns 204, terminates wsA, and keeps subIdB alive for inline commits.
     expect((await delWithOwner(fx.owner, utf8Bytes(JSON.stringify({ subscription_id: subIdA })))).status).toBe(204);
-    expect((await readerA.read()).done).toBe(true);
+    expect((await wsA.waitClosed()).code).toBe(1000);
 
     const ct1 = utf8Bytes("subB-still-inline");
     const env1 = await makeSingleInlineEnvelope(ct1);
@@ -830,8 +768,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     });
     expect(r1.status).toBe(200);
     expect((await r1.json<{ upload_mode: string }>()).upload_mode).toBe("inline");
-    const frameB = await readSSEFrame(readerB);
-    expect(parseSSEData(frameB).transfer_id).toBe(env1.transfer_id);
+    expect((await wsB.nextEvent()).data.transfer_id).toBe(env1.transfer_id);
     expect((await fx.ownerCall("POST", `${fx.mbPath}/transfers/${env1.transfer_id}/ack`)).status).toBe(204);
 
     // Idempotent 204 for already-closed subIdA and unknown well-formed subscription_id.
@@ -840,9 +777,9 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       (await delWithOwner(fx.owner, utf8Bytes(JSON.stringify({ subscription_id: "0123456789abcdef0123456789abcdef" })))).status
     ).toBe(204);
 
-    // Exact DELETE for subIdB closes readerB; next transfer immediately falls back to presigned.
+    // Exact DELETE for subIdB closes wsB; next transfer immediately falls back to presigned.
     expect((await delWithOwner(fx.owner, utf8Bytes(JSON.stringify({ subscription_id: subIdB })))).status).toBe(204);
-    expect((await readerB.read()).done).toBe(true);
+    expect((await wsB.waitClosed()).code).toBe(1000);
 
     const env2 = await makeSingleInlineEnvelope(ct1);
     const r2 = await fx.call(`${fx.mbPath}/transfers`, {
@@ -903,9 +840,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     expect((await internal("/_internal/authority/activate", "POST", { target_mode: "relay", authority_epoch: 1 })).status).toBe(200);
 
     const fx = await setupMailbox(localEnv, OFFICIAL_ORIGIN, rawKey);
-    const sse = await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`);
-    const reader = sse.body!.getReader();
-    expect(await readSSEFrame(reader)).toBe(": connected\n\n");
+    const ws = acceptTestWebSocket(await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" }));
 
     const acctStub = env.ACCOUNT_DO.get(env.ACCOUNT_DO.idFromName(subject));
     const readUsedBytes = async () =>
@@ -997,7 +932,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       expect(await readUsedBytes()).toBe(0);
       expect(s3Counts).toEqual({ put: 0, head: 0, get: 0, del: 0 });
     } finally {
-      await reader.cancel();
+      await ws.close();
     }
   });
 });
