@@ -8,13 +8,21 @@
   "compatibility_flags": ["nodejs_compat"],
   "observability": {
     "enabled": true,
+    "head_sampling_rate": 1,
+    "redact_query_string": true,
     "logs": {
       "enabled": true,
-      "head_sampling_rate": 1
+      "head_sampling_rate": 1,
+      "invocation_logs": true,
+      "persist": true
     },
     "traces": {
       "enabled": true,
-      "head_sampling_rate": 0.01
+      "head_sampling_rate": 0.01,
+      "persist": true
+    },
+    "issues": {
+      "enabled": true
     }
   },
   "durable_objects": {
@@ -77,13 +85,21 @@
       ],
       "observability": {
         "enabled": true,
+        "head_sampling_rate": 1,
+        "redact_query_string": true,
         "logs": {
           "enabled": true,
-          "head_sampling_rate": 1
+          "head_sampling_rate": 1,
+          "invocation_logs": true,
+          "persist": true
         },
         "traces": {
           "enabled": true,
-          "head_sampling_rate": 0.01
+          "head_sampling_rate": 0.01,
+          "persist": true
+        },
+        "issues": {
+          "enabled": true
         }
       },
       "durable_objects": {
