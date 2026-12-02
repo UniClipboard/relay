@@ -16,6 +16,7 @@ import {
   utf8Bytes,
 } from "../src/crypto";
 import worker, { clearAuthorityCache } from "../src/index";
+import { acceptTestWebSocket } from "./ws-helper";
 
 const OFFICIAL_ORIGIN = "https://relay.uniclipboard.app";
 const MOCK_S3_ORIGIN = "https://mock-s3.example";
@@ -66,15 +67,6 @@ async function signOwnerHeaders(
 function withCfCountry(req: Request, country: string): Request {
   Object.defineProperty(req, "cf", { value: { country }, configurable: true });
   return req;
-}
-
-async function readSSEFrame(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> {
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) throw new Error("Expected an SSE frame");
-    const frame = new TextDecoder().decode(value);
-    if (frame !== ": keepalive\n\n") return frame;
-  }
 }
 
 describe("Official Relay Local Projection, Authority Handoff & Atomic Quota E2E", () => {
@@ -931,20 +923,21 @@ describe("Official Relay Local Projection, Authority Handoff & Atomic Quota E2E"
       if (!headers.has("X-Unic-Relay-Key")) headers.set("X-Unic-Relay-Key", rawKey);
       return worker.fetch(withCfCountry(new Request(`${OFFICIAL_ORIGIN}${path}`, { ...init, headers }), country), workerEnv);
     };
-    const ownerReq = async (method: string, path: string) =>
+    const ownerReq = async (method: string, path: string, extraHeaders: Record<string, string> = {}) =>
       relay(path, {
         method,
-        headers: await signOwnerHeaders(owner, method, path),
+        headers: {
+          ...(await signOwnerHeaders(owner, method, path)),
+          ...extraHeaders,
+        },
       });
 
     expect((await ownerReq("PUT", `${mbPath}/senders/${tokHash}`)).status).toBe(204);
 
-    const sse = await ownerReq("GET", `${mbPath}/events?notification_ack=1`);
-    expect(sse.status).toBe(200);
-    const reader = sse.body!.getReader();
+    const wsResp = await ownerReq("GET", `${mbPath}/events?notification_ack=1`, { Upgrade: "websocket" });
+    expect(wsResp.status).toBe(101);
+    const ws = acceptTestWebSocket(wsResp);
     try {
-      expect(await readSSEFrame(reader)).toBe(": connected\n\n");
-
       const env2 = makeEnvelope({
         total_chunks: 2,
         chunk_size: 256 * 1024,
@@ -967,7 +960,7 @@ describe("Official Relay Local Projection, Authority Handoff & Atomic Quota E2E"
         relay_upload_fallback: boolean;
       }>();
       expect(created.relay_upload_fallback).toBe(true);
-      expect(await readSSEFrame(reader)).toContain("event: transfer_announced");
+      expect((await ws.nextEvent()).event).toBe("transfer_announced");
 
       const ct0 = hexToBytes(vector.transfer.ciphertexts_hex[0]);
       const tPath = `${mbPath}/transfers/${env2.transfer_id}`;
@@ -988,9 +981,7 @@ describe("Official Relay Local Projection, Authority Handoff & Atomic Quota E2E"
           })
         ).status
       ).toBe(204);
-      const ready0 = JSON.parse(
-        (await readSSEFrame(reader)).split("\n").find((l) => l.startsWith("data: "))!.slice(6)
-      ) as { notification_id: string };
+      const ready0 = (await ws.nextEvent<{ notification_id: string }>()).data;
       expect(ready0.notification_id).toMatch(/^[0-9a-f]{32}$/);
 
       const ct1 = hexToBytes(vector.transfer.ciphertexts_hex[1]);
@@ -1009,7 +1000,7 @@ describe("Official Relay Local Projection, Authority Handoff & Atomic Quota E2E"
           })
         ).status
       ).toBe(204);
-      await readSSEFrame(reader);
+      await ws.nextEvent();
 
       const listed = await ownerReq("GET", `${mbPath}/transfers`);
       expect(listed.status).toBe(200);
@@ -1029,7 +1020,7 @@ describe("Official Relay Local Projection, Authority Handoff & Atomic Quota E2E"
       expect((await ownerReq("POST", `${tPath}/ack`)).status).toBe(204);
       expect(mockGlobalObjects.size).toBe(0);
     } finally {
-      await reader.cancel();
+      await ws.close();
     }
 
     // Unknown, expired, and non-relay-scope misses are rejected locally with 0 Cloud calls.

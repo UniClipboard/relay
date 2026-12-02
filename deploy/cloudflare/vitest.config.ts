@@ -28,7 +28,6 @@ export default defineConfig({
           },
         },
         bindings: {
-          HYPER_KEEPALIVE_MS: "250",
           S3_ENDPOINT: "https://mock-s3.example",
           S3_REGION: "auto",
           S3_BUCKET: "unic-global-bucket",

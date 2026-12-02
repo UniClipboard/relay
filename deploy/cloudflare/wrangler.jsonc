@@ -61,7 +61,6 @@
     "HYPER_MAX_TTL_SEC": "1800",
     "HYPER_MAX_SENDERS": "64",
     "HYPER_MAX_TRANSFERS": "32",
-    "HYPER_KEEPALIVE_MS": "25000",
     "S3_REGION": "auto",
     "S3_FORCE_PATH_STYLE": "false",
     "S3_KEY_PREFIX": "mailboxes",
@@ -144,8 +143,7 @@
         "HYPER_DEFAULT_TTL_SEC": "600",
         "HYPER_MAX_TTL_SEC": "1800",
         "HYPER_MAX_SENDERS": "64",
-        "HYPER_MAX_TRANSFERS": "32",
-        "HYPER_KEEPALIVE_MS": "25000"
+        "HYPER_MAX_TRANSFERS": "32"
       }
     }
   }
