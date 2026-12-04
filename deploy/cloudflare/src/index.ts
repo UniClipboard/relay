@@ -395,10 +395,17 @@ export default {
         if (request.method !== "GET" && request.method !== "HEAD") {
           return Response.json({ error: "method_not_allowed" }, { status: 405 });
         }
+        const healthHeaders = {
+          "X-Unic-Relay-Inline-Max-Bytes": String(FIXED_INLINE_MAX_BYTES),
+          "X-Unic-Relay-Direct-Max-Bytes": String(FIXED_DIRECT_MAX_BYTES),
+        };
         if (request.method === "HEAD") {
           return new Response(null, {
             status: 200,
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              ...healthHeaders,
+            },
           });
         }
         return Response.json(
@@ -409,12 +416,7 @@ export default {
             storage: "s3-direct",
             storage_profiles: configuredStorageProfiles(env),
           },
-          {
-            headers: {
-              "X-Unic-Relay-Inline-Max-Bytes": String(FIXED_INLINE_MAX_BYTES),
-              "X-Unic-Relay-Direct-Max-Bytes": String(FIXED_DIRECT_MAX_BYTES),
-            },
-          }
+          { headers: healthHeaders }
         );
       }
 

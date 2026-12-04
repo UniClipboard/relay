@@ -226,13 +226,33 @@ export class S3Client {
     };
   }
 
-  async putObject(key: string, body: Uint8Array, digest: Uint8Array, nowMs = Date.now()): Promise<string> {
+  async putObject(
+    key: string,
+    body: Uint8Array,
+    digest: Uint8Array,
+    nowMs = Date.now(),
+    timeoutMs = STORAGE_REQUEST_TIMEOUT_MS
+  ): Promise<string> {
     if (this.r2) {
-      const obj = await this.r2.put(key, body, { sha256: bytesToHex(digest) });
-      if (!obj) {
-        throw new S3Error("R2 PUT returned no object", 502);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const putPromise = this.r2.put(key, body, { sha256: bytesToHex(digest) });
+      // Prevent unhandled rejection if r2.put() settles after the deadline has elapsed;
+      // callers keep fallback cleanup queued on status 408 to delete any late-created object.
+      void putPromise.then(() => undefined, () => undefined);
+      try {
+        const obj = await Promise.race([
+          putPromise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new S3Error("R2 PUT timed out", 408)), timeoutMs);
+          }),
+        ]);
+        if (!obj) {
+          throw new S3Error("R2 PUT returned no object", 502);
+        }
+        return obj.etag.replace(/^"|"$/g, "");
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
       }
-      return obj.etag.replace(/^"|"$/g, "");
     }
     const resp = await this.signedFetch("PUT", key, nowMs, { "x-amz-content-sha256": bytesToHex(digest) }, body);
     const etag = (resp.headers.get("ETag") ?? "").replace(/^"|"$/g, "");

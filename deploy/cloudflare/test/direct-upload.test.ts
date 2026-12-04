@@ -19,7 +19,7 @@ import {
   utf8Bytes,
 } from "../src/crypto";
 import worker, { clearAuthorityCache } from "../src/index";
-import { S3Client } from "../src/s3";
+import { S3Client, S3Error } from "../src/s3";
 import { acceptTestWebSocket } from "./ws-helper";
 
 const ORIGIN = "http://example.com";
@@ -76,8 +76,11 @@ async function makeDirectEnvelope(ciphertext: Uint8Array, overrides: Partial<Env
 
 describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", () => {
   const globalObjects = new Map<string, Uint8Array>();
+  const globalETags = new Map<string, string>();
   const cnObjects = new Map<string, Uint8Array>();
   let s3Counts = { put: 0, copy: 0, head: 0, get: 0, del: 0 };
+  let lastCopyIfMatch: string | null = null;
+  let nextGlobalPutETag: string | null = null;
   let failNextS3Put: ((req: Request) => Promise<Response | void>) | null = null;
   let cloudHandler: ((req: Request) => Promise<Response>) | null = null;
 
@@ -87,10 +90,13 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
 
   async function handleMockS3(req: Request, url: URL): Promise<Response> {
     const store = url.origin === MOCK_CN_S3_ORIGIN ? cnObjects : globalObjects;
+    const etagFor = async (path: string, obj: Uint8Array) =>
+      url.origin === MOCK_S3_ORIGIN && globalETags.has(path) ? `"${globalETags.get(path)!}"` : objectETag(obj);
     if (req.method === "PUT") {
       const copySource = req.headers.get("x-amz-copy-source");
       if (copySource) {
         s3Counts.copy++;
+        lastCopyIfMatch = req.headers.get("x-amz-copy-source-if-match");
         const bucketPrefix = "/unic-cn-bucket";
         const sourcePath =
           url.origin === MOCK_CN_S3_ORIGIN && copySource.startsWith(`${bucketPrefix}/`)
@@ -98,10 +104,13 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
             : copySource;
         const src = store.get(sourcePath);
         if (!src) return new Response(null, { status: 404 });
-        if (req.headers.get("x-amz-copy-source-if-match") !== (await objectETag(src))) {
+        if (lastCopyIfMatch !== (await etagFor(sourcePath, src))) {
           return new Response(null, { status: 412 });
         }
         store.set(url.pathname, src.slice());
+        if (url.origin === MOCK_S3_ORIGIN && globalETags.has(sourcePath)) {
+          globalETags.set(url.pathname, globalETags.get(sourcePath)!);
+        }
         return new Response("<CopyObjectResult></CopyObjectResult>");
       }
       s3Counts.put++;
@@ -109,7 +118,12 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
       if (failure) return failure;
       const obj = new Uint8Array(await req.arrayBuffer());
       store.set(url.pathname, obj);
-      return new Response(null, { status: 200, headers: { ETag: await objectETag(obj) } });
+      if (url.origin === MOCK_S3_ORIGIN && nextGlobalPutETag) {
+        globalETags.set(url.pathname, nextGlobalPutETag);
+      } else if (url.origin === MOCK_S3_ORIGIN) {
+        globalETags.delete(url.pathname);
+      }
+      return new Response(null, { status: 200, headers: { ETag: await etagFor(url.pathname, obj) } });
     }
     if (req.method === "HEAD") {
       s3Counts.head++;
@@ -117,7 +131,7 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
       if (!obj) return new Response(null, { status: 404 });
       return new Response(null, {
         status: 200,
-        headers: { "Content-Length": String(obj.byteLength), ETag: await objectETag(obj) },
+        headers: { "Content-Length": String(obj.byteLength), ETag: await etagFor(url.pathname, obj) },
       });
     }
     if (req.method === "GET") {
@@ -129,6 +143,7 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
     if (req.method === "DELETE") {
       s3Counts.del++;
       store.delete(url.pathname);
+      if (url.origin === MOCK_S3_ORIGIN) globalETags.delete(url.pathname);
       return new Response(null, { status: 204 });
     }
     return new Response(null, { status: 405 });
@@ -136,8 +151,11 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
 
   beforeEach(async () => {
     globalObjects.clear();
+    globalETags.clear();
     cnObjects.clear();
     s3Counts = { put: 0, copy: 0, head: 0, get: 0, del: 0 };
+    lastCopyIfMatch = null;
+    nextGlobalPutETag = null;
     failNextS3Put = null;
     cloudHandler = null;
     clearCloudVerifyCache();
@@ -197,6 +215,11 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
     const health = await worker.fetch(new Request(`${ORIGIN}/healthz`), env);
     expect(health.status).toBe(200);
     expect(health.headers.get(DIRECT_CAP_HEADER)).toBe(String(MAX_DIRECT_BYTES));
+
+    const headHealth = await worker.fetch(new Request(`${ORIGIN}/healthz`, { method: "HEAD" }), env);
+    expect(headHealth.status).toBe(200);
+    expect(headHealth.headers.get(DIRECT_CAP_HEADER)).toBe(String(MAX_DIRECT_BYTES));
+    expect(await headHealth.text()).toBe("");
 
     const fx = await setupMailbox();
     const wsResp = await fx.ownerCall("GET", `${fx.mbPath}/events?notification_ack=1`, { Upgrade: "websocket" });
@@ -443,6 +466,17 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
       ).status
     ).toBe(413);
 
+    // 4b. Undersized (< GCM_TAG_SIZE) -> 400 size_mismatch before quota deduction.
+    const tooSmall = new Uint8Array(GCM_TAG_SIZE - 1);
+    const tooSmallEnv = await makeDirectEnvelope(tooSmall);
+    const tooSmallRes = await fx.call(`${fx.mbPath}/transfers`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": DIRECT_CONTENT_TYPE },
+      body: encodeSingleFrame(tooSmallEnv, tooSmall),
+    });
+    expect(tooSmallRes.status).toBe(400);
+    expect((await tooSmallRes.json<{ error: string }>()).error).toBe("size_mismatch");
+
     expect(await readUsedBytes()).toBe(0);
 
     // 5. Valid direct create charges once; duplicate returns 409 without double-charging.
@@ -627,5 +661,285 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
 
     expect(r2Calls).toEqual({ put: 1, head: 2, del: 1 });
     expect(s3Counts).toEqual({ put: 0, copy: 0, head: 0, get: 0, del: 0 });
+  });
+
+  it("rejects permanent 403 direct storage errors without presigned downgrade and recovers pending direct uploads on matching retry without double-charging", async () => {
+    const PROJECTION_SECRET = "test-direct-recovery-secret";
+    const subject = `usr_direct_rec_${crypto.randomUUID()}`;
+    const rawKey = `uc_dc_direct_rec_${crypto.randomUUID()}`;
+    const keyHash = bytesToHex(await sha256(utf8Bytes(rawKey)));
+    const localEnv: Env = {
+      ...env,
+      CLOUD_VERIFY_URL: "https://mock-cloud.example/api/relay/v2/keys/verify",
+      CLOUD_PROJECTION_SECRET: PROJECTION_SECRET,
+      CLOUD_VERIFY_SECRET: "unused",
+    };
+    const nowDate = new Date();
+    const curMonthStartMs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1, 0, 0, 0, 0);
+
+    await runInDurableObject(env.AUTHORITY_DO.get(env.AUTHORITY_DO.idFromName("global")), (_inst, state) => {
+      state.storage.sql.exec("DELETE FROM staged_accounts");
+      state.storage.sql.exec("DELETE FROM staged_credentials");
+      state.storage.sql.exec("DELETE FROM staged_reservations");
+      state.storage.sql.exec("DELETE FROM known_subjects");
+      state.storage.sql.exec(
+        `INSERT OR REPLACE INTO authority_state (
+          id, mode, auth_source, authority_epoch, staged_epoch, staged_month_start_ms,
+          staged_expected_accounts, staged_expected_credentials, staged_expected_reservations,
+          drained_epoch, updated_at_ms
+        ) VALUES (1, 'cloud', 'cloud', 0, NULL, NULL, NULL, NULL, NULL, NULL, 0)`
+      );
+    });
+
+    const internal = (path: string, method: string, body: unknown) =>
+      worker.fetch(
+        new Request(`${OFFICIAL_ORIGIN}${path}`, {
+          method,
+          headers: { Authorization: `Bearer ${PROJECTION_SECRET}`, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        localEnv
+      );
+
+    expect(
+      (
+        await internal("/_internal/authority/prepare", "POST", {
+          target_mode: "relay",
+          authority_epoch: 1,
+          month_start_ms: curMonthStartMs,
+          expected_accounts: 1,
+          expected_credentials: 1,
+        })
+      ).status
+    ).toBe(200);
+    expect(
+      (
+        await internal("/_internal/projection", "POST", {
+          handoff_epoch: 1,
+          events: [
+            { kind: "account", subject, quota_bytes: 10 * 1024 * 1024, used_bytes: 0, month_start_ms: curMonthStartMs, revision: 1, handoff_epoch: 1 },
+            { kind: "credential", key_hash: keyHash, subject, scope: "relay", expires_at_ms: Date.now() + 3600_000, max_transfer_bytes: 10 * 1024 * 1024, revoked: false, revision: 1, handoff_epoch: 1 },
+          ],
+        })
+      ).status
+    ).toBe(200);
+    expect((await internal("/_internal/authority/activate", "POST", { target_mode: "relay", authority_epoch: 1 })).status).toBe(200);
+
+    const fx = await setupMailbox(localEnv, OFFICIAL_ORIGIN, rawKey);
+    const acctStub = env.ACCOUNT_DO.get(env.ACCOUNT_DO.idFromName(subject));
+    const readUsedBytes = async () =>
+      runInDurableObject(acctStub, (_inst, state) =>
+        state.storage.sql.exec<{ used_bytes: number }>("SELECT used_bytes FROM account_state WHERE id = 1").toArray()[0]?.used_bytes ?? 0
+      );
+
+    // Case A: Permanent 403 -> 502 storage_error -> conflicting retry rejected -> matching direct retry succeeds without double-charging.
+    const payloadA = utf8Bytes("direct-permanent-403-recovery-payload-A");
+    const envA = await makeDirectEnvelope(payloadA);
+    failNextS3Put = async () => new Response(null, { status: 403 });
+
+    const failRes = await fx.call(`${fx.mbPath}/transfers`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": DIRECT_CONTENT_TYPE },
+      body: encodeSingleFrame(envA, payloadA),
+    });
+    expect(failRes.status).toBe(502);
+    expect((await failRes.json<{ error: string }>()).error).toBe("storage_error");
+    expect(await readUsedBytes()).toBe(payloadA.byteLength);
+
+    // Cleanup was cleared for definitive 403, and transfer stays pending.
+    const pendingRow = await runInDurableObject(fx.stub, (_inst, state) => ({
+      pending: state.storage.sql
+        .exec<{ direct_pending: number }>("SELECT direct_pending FROM transfers_v2 WHERE transfer_id = ?", envA.transfer_id)
+        .one().direct_pending,
+      cleanup: state.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM fallback_cleanup").one().c,
+    }));
+    expect(pendingRow).toEqual({ pending: 1, cleanup: 0 });
+
+    // Conflicting retry (different payload/envelope with same transfer_id) is rejected with 409.
+    const otherPayload = utf8Bytes("conflicting-direct-retry-payload-bytes");
+    const conflictEnv = await makeDirectEnvelope(otherPayload, { transfer_id: envA.transfer_id });
+    failNextS3Put = null;
+    expect(
+      (
+        await fx.call(`${fx.mbPath}/transfers`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": DIRECT_CONTENT_TYPE },
+          body: encodeSingleFrame(conflictEnv, otherPayload),
+        })
+      ).status
+    ).toBe(409);
+
+    // Matching direct retry resumes upload and reuses the original quota debit.
+    const resumeRes = await fx.call(`${fx.mbPath}/transfers`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": DIRECT_CONTENT_TYPE },
+      body: encodeSingleFrame(envA, payloadA),
+    });
+    expect(resumeRes.status).toBe(200);
+    expect((await resumeRes.json<{ upload_mode: string }>()).upload_mode).toBe("direct");
+    expect(await readUsedBytes()).toBe(payloadA.byteLength);
+
+    // Completed duplicate is rejected with 409.
+    expect(
+      (
+        await fx.call(`${fx.mbPath}/transfers`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": DIRECT_CONTENT_TYPE },
+          body: encodeSingleFrame(envA, payloadA),
+        })
+      ).status
+    ).toBe(409);
+
+    // Case B: Matching JSON retry on a pending direct upload transitions to presigned without double-charging.
+    const payloadB = utf8Bytes("direct-permanent-403-presigned-recovery-B");
+    const envB = await makeDirectEnvelope(payloadB);
+    failNextS3Put = async () => new Response(null, { status: 403 });
+    expect(
+      (
+        await fx.call(`${fx.mbPath}/transfers`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": DIRECT_CONTENT_TYPE },
+          body: encodeSingleFrame(envB, payloadB),
+        })
+      ).status
+    ).toBe(502);
+    expect(await readUsedBytes()).toBe(payloadA.byteLength + payloadB.byteLength);
+
+    failNextS3Put = null;
+    const presignRetry = await fx.call(`${fx.mbPath}/transfers`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify(envB),
+    });
+    expect(presignRetry.status).toBe(200);
+    const presignBody = await presignRetry.json<{ upload_mode: string; upload_urls: Array<{ url: string }> }>();
+    expect(presignBody.upload_mode).toBe("presigned");
+    expect(presignBody.upload_urls).toHaveLength(1);
+    expect(await readUsedBytes()).toBe(payloadA.byteLength + payloadB.byteLength);
+
+    // Subsequent duplicate after transitioning to presigned returns 409.
+    expect(
+      (
+        await fx.call(`${fx.mbPath}/transfers`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify(envB),
+        })
+      ).status
+    ).toBe(409);
+
+    expect((await fx.ownerCall("POST", `${fx.mbPath}/transfers/${envA.transfer_id}/ack`)).status).toBe(204);
+    expect((await fx.ownerCall("POST", `${fx.mbPath}/transfers/${envB.transfer_id}/ack`)).status).toBe(204);
+  });
+
+  it("bounds native R2 putObject with a deadline and returns 408 so fallback cleanup can remove late writes", async () => {
+    let resolveLatePut!: (obj: R2Object) => void;
+    const mockR2 = {
+      put: () => new Promise<R2Object>((resolve) => { resolveLatePut = resolve; }),
+      head: async () => null,
+      delete: async () => undefined,
+    } as unknown as R2Bucket;
+
+    const client = new S3Client(
+      {
+        endpoint: MOCK_S3_ORIGIN,
+        region: "auto",
+        bucket: "unic-global-bucket",
+        accessKeyId: "AK",
+        secretAccessKey: "SK",
+        forcePathStyle: true,
+        keyPrefix: "mailboxes",
+        presignTtlSec: 300,
+      },
+      mockR2
+    );
+
+    const body = utf8Bytes("stalled-r2-put-payload");
+    const digest = await sha256(body);
+    const key = client.objectKey("b".repeat(32), "1".repeat(32), 0);
+
+    await expect(client.putObject(key, body, digest, Date.now(), 25)).rejects.toMatchObject({
+      name: "Error",
+      status: 408,
+    } satisfies Partial<S3Error>);
+
+    // Resolving the underlying R2 put after timeout does not throw or leak unhandled rejections.
+    resolveLatePut({ key, size: body.byteLength, etag: `"late-etag"` } as unknown as R2Object);
+  });
+
+  it("uses the R2 binding for global profile HEAD and ACK DELETE while passing opaque ETag to HTTP COPY", async () => {
+    const fx = await setupMailbox(env, OFFICIAL_ORIGIN);
+    const r2Calls = { put: 0, head: 0, del: 0 };
+    const opaqueETag = "opaque-r2-etag-not-sha256-digest";
+    nextGlobalPutETag = opaqueETag;
+
+    const mockR2 = {
+      async put(key: string, value: Uint8Array) {
+        r2Calls.put++;
+        globalObjects.set(`/unic-global-bucket/${key}`, value.slice());
+        globalETags.set(`/unic-global-bucket/${key}`, opaqueETag);
+        return { key, size: value.byteLength, etag: `"${opaqueETag}"` };
+      },
+      async head(key: string) {
+        r2Calls.head++;
+        const path = `/unic-global-bucket/${key}`;
+        const body = globalObjects.get(path);
+        if (!body) return null;
+        const etag = globalETags.get(path) ?? bytesToHex(await sha256(body));
+        return { key, size: body.byteLength, etag: `"${etag}"` };
+      },
+      async delete(key: string) {
+        r2Calls.del++;
+        const path = `/unic-global-bucket/${key}`;
+        globalObjects.delete(path);
+        globalETags.delete(path);
+      },
+    } as unknown as R2Bucket;
+
+    await runInDurableObject(fx.stub, (inst) => {
+      Object.defineProperty(inst, "env", {
+        value: { ...(inst as unknown as { env: Env }).env, R2_BUCKET: mockR2 },
+        configurable: true,
+      });
+    });
+
+    const payload = utf8Bytes("worker-level-global-r2-binding-presigned-payload");
+    const envelope = await makeDirectEnvelope(payload);
+
+    const createRes = await fx.call(`${fx.mbPath}/transfers`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify(envelope),
+    });
+    expect(createRes.status).toBe(200);
+    const { upload_urls } = await createRes.json<{ upload_urls: Array<{ url: string }> }>();
+
+    // Presigned PUT populates the fixture store with the opaque ETag.
+    const putRes = await fetch(upload_urls[0].url, { method: "PUT", body: payload });
+    expect(putRes.status).toBe(200);
+    expect(putRes.headers.get("ETag")).toBe(`"${opaqueETag}"`);
+
+    s3Counts = { put: 0, copy: 0, head: 0, get: 0, del: 0 };
+    lastCopyIfMatch = null;
+
+    // Commit uses R2 binding HEAD (0 HTTP HEAD) and passes the opaque ETag to HTTP COPY.
+    expect(
+      (
+        await fx.call(`${fx.mbPath}/transfers/${envelope.transfer_id}/chunks/0/commit`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${fx.deliveryToken}` },
+        })
+      ).status
+    ).toBe(204);
+    expect(r2Calls.head).toBe(1);
+    expect(s3Counts).toEqual({ put: 0, copy: 1, head: 0, get: 0, del: 0 });
+    expect(lastCopyIfMatch).toBe(`"${opaqueETag}"`);
+    expect(globalObjects.size).toBe(2);
+
+    // ACK deletes both upload and committed keys through the R2 binding (0 HTTP DELETE).
+    expect((await fx.ownerCall("POST", `${fx.mbPath}/transfers/${envelope.transfer_id}/ack`)).status).toBe(204);
+    expect(r2Calls.del).toBe(2);
+    expect(s3Counts.del).toBe(0);
+    expect(globalObjects.size).toBe(0);
   });
 });

@@ -98,6 +98,7 @@ type TransferRow = {
   total_ciphertext_bytes: number;
   expires_at_ms: number;
   storage_profile: string;
+  direct_pending: number;
 };
 
 type CommittedChunk = { size: number; key: string; etag: string; fallback?: true };
@@ -214,7 +215,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
         chunk_size INTEGER NOT NULL,
         total_ciphertext_bytes INTEGER NOT NULL,
         expires_at_ms INTEGER NOT NULL,
-        storage_profile TEXT NOT NULL DEFAULT 'global'
+        storage_profile TEXT NOT NULL DEFAULT 'global',
+        direct_pending INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS nonces (
         nonce TEXT PRIMARY KEY,
@@ -289,6 +291,11 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (!cols.some((c) => c.name === "storage_profile")) {
       this.ctx.storage.sql.exec(
         "ALTER TABLE transfers_v2 ADD COLUMN storage_profile TEXT NOT NULL DEFAULT 'global'"
+      );
+    }
+    if (!cols.some((c) => c.name === "direct_pending")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE transfers_v2 ADD COLUMN direct_pending INTEGER NOT NULL DEFAULT 0"
       );
     }
 
@@ -1208,6 +1215,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         if (frameCt.byteLength > maxCtBytes) return jsonErr(413, "payload_too_large");
         if (
           frameCt.byteLength === 0 ||
+          (directCt !== null && frameCt.byteLength < GCM_TAG_SIZE) ||
           frameCt.byteLength !== env.total_ciphertext_bytes ||
           frameCt.byteLength > env.chunk_size + GCM_TAG_SIZE
         ) {
@@ -1232,6 +1240,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         tr: TransferRow;
         directKey: string;
         operations: Map<number, Promise<void> | null>;
+        s3: S3Client;
       };
 
       // Serialize transfer creation while Cloud commits the quota reservation.
@@ -1251,9 +1260,99 @@ export class MailboxDurableObject extends DurableObject<Env> {
         if (releasable) {
           return this.createReservedTransfer(request, mailboxId, env, sender, payloadHash, storageProfile, s3, signingAtMs);
         }
-        if (this.deletingTransfers.has(env.transfer_id) || this.getTransfer(env.transfer_id) ||
-            this.getReservedTransfer(env.transfer_id)) {
+        if (this.deletingTransfers.has(env.transfer_id) || this.getReservedTransfer(env.transfer_id)) {
           return jsonErr(409, "already_exists");
+        }
+        const existingTransfer = this.getTransfer(env.transfer_id);
+        if (existingTransfer) {
+          if (
+            existingTransfer.direct_pending !== 1 ||
+            this.chunkOperations.has(env.transfer_id) ||
+            existingTransfer.sender_hash !== currentSender.token_hash ||
+            existingTransfer.envelope_json !== envJson ||
+            inlineCt !== null
+          ) {
+            return jsonErr(409, "already_exists");
+          }
+          if (existingTransfer.expires_at_ms <= signingAtMs) {
+            return jsonErr(400, "expired");
+          }
+          const existingRes = this.ctx.storage.sql
+            .exec<{ subject: string; key_hash: string; status: string }>(
+              "SELECT subject, key_hash, status FROM transfer_reservations WHERE transfer_id = ?",
+              env.transfer_id
+            )
+            .toArray()[0];
+          if (existingRes && existingRes.status !== "unmetered") {
+            const retryCloudSubject = request.headers.get("X-Internal-Cloud-Subject")?.trim() || null;
+            const retryCloudKeyHash = request.headers.get("X-Internal-Cloud-Key-Hash")?.trim() || null;
+            const storedIsAlias =
+              existingRes.subject === "" ||
+              existingRes.subject.startsWith("keyhash:") ||
+              existingRes.subject === existingRes.key_hash ||
+              (retryCloudKeyHash !== null && existingRes.subject === retryCloudKeyHash);
+            const identityMatches =
+              retryCloudSubject && !storedIsAlias
+                ? existingRes.subject === retryCloudSubject
+                : retryCloudKeyHash
+                  ? existingRes.key_hash === retryCloudKeyHash ||
+                    existingRes.subject === retryCloudKeyHash ||
+                    existingRes.subject === `keyhash:${retryCloudKeyHash}`
+                  : false;
+            if (!identityMatches) {
+              return jsonErr(409, "already_exists");
+            }
+          }
+
+          const existingProfile = parseStorageProfile(existingTransfer.storage_profile);
+          const existingS3 = this.getS3ClientForProfile(existingProfile);
+          if (!existingS3) return jsonErr(503, "s3_not_configured");
+
+          if (directCt !== null) {
+            const startedAtMs = Date.now();
+            const directKey = `${existingS3.objectKey(mailboxId, env.transfer_id, 0)}/direct/${crypto.randomUUID()}`;
+            this.queueObjectCleanup(
+              directKey,
+              existingProfile,
+              startedAtMs + FALLBACK_CLEANUP_RETRY_MS,
+              startedAtMs + FALLBACK_CLEANUP_WINDOW_MS
+            );
+            await this.scheduleNextAlarm();
+            const operations = new Map<number, Promise<void> | null>([[0, null]]);
+            this.chunkOperations.set(env.transfer_id, operations);
+            this.fallbackWrites.add(directKey);
+            return { kind: "direct_upload", tr: existingTransfer, directKey, operations, s3: existingS3 };
+          }
+
+          const presignAtMs = Date.now();
+          const presignTtl = this.presignTtlFor(presignAtMs, existingTransfer.expires_at_ms, existingS3.presignTtlSec);
+          const signed = await existingS3.presignPut(
+            existingS3.objectKey(mailboxId, env.transfer_id, 0),
+            presignTtl,
+            presignAtMs
+          );
+          if (Date.now() >= existingTransfer.expires_at_ms) {
+            return jsonErr(400, "expired");
+          }
+          const announcedEvt = this.ctx.storage.transactionSync(() => {
+            this.ctx.storage.sql.exec("UPDATE transfers_v2 SET direct_pending = 0 WHERE transfer_id = ?", env.transfer_id);
+            return this.recordEvent({
+              event: "transfer_announced",
+              transfer_id: env.transfer_id,
+              envelope: env,
+              available_bitmap: existingTransfer.available_b64,
+              expires_at_ms: existingTransfer.expires_at_ms,
+            });
+          });
+          this.broadcastEvent(announcedEvt);
+          return Response.json({
+            transfer_id: env.transfer_id,
+            expires_at_ms: existingTransfer.expires_at_ms,
+            max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
+            upload_mode: "presigned",
+            upload_urls: [{ index: 0, ...signed }],
+            ...(new URL(request.url).origin === OFFICIAL_RELAY_ORIGIN && { relay_upload_fallback: true }),
+          });
         }
 
         if (this.activeTransferCount() >= this.maxTransfers) return jsonErr(429, "mailbox_full");
@@ -1483,13 +1582,14 @@ export class MailboxDurableObject extends DurableObject<Env> {
             total_ciphertext_bytes: env.total_ciphertext_bytes,
             expires_at_ms: validated.expiresAtMs,
             storage_profile: storageProfile,
+            direct_pending: 1,
           };
           this.ctx.storage.transactionSync(() => {
             this.ctx.storage.sql.exec(
               `INSERT INTO transfers_v2 (
                 transfer_id, sender_hash, envelope_json, chunk_sizes_json,
-                available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile, direct_pending
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               tr.transfer_id,
               tr.sender_hash,
               tr.envelope_json,
@@ -1499,7 +1599,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
               tr.chunk_size,
               tr.total_ciphertext_bytes,
               tr.expires_at_ms,
-              tr.storage_profile
+              tr.storage_profile,
+              tr.direct_pending
             );
             markReservationCommittedSql();
             this.queueObjectCleanup(
@@ -1513,7 +1614,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
           const operations = new Map<number, Promise<void> | null>([[0, null]]);
           this.chunkOperations.set(env.transfer_id, operations);
           this.fallbackWrites.add(directKey);
-          return { kind: "direct_upload", tr, directKey, operations };
+          return { kind: "direct_upload", tr, directKey, operations, s3 };
         }
 
         // Decide inline vs presigned only AFTER quota wait finishes, and re-verify at commit instant.
@@ -1652,7 +1753,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         env,
         directCt!,
         directDigest!,
-        s3,
+        barrierResult.s3,
         barrierResult.tr,
         barrierResult.directKey,
         barrierResult.operations
@@ -1691,11 +1792,19 @@ export class MailboxDurableObject extends DurableObject<Env> {
       try {
         etag = await timeRelayStep("storage_direct_put", () => s3.putObject(directKey, ciphertext, digest));
       } catch (error) {
+        const isPermanentStorageError =
+          error instanceof S3Error && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
         if (error instanceof S3Error && error.status < 500 && error.status !== 408) {
           this.clearFallbackCleanup(directKey);
         }
         if (!isActive()) {
           return jsonErr(410, "gone");
+        }
+        if (isPermanentStorageError) {
+          // Do not return a presigned 200 after a permanent storage failure (e.g. 403 write permission error).
+          // Leave direct_pending = 1 so a matching retry can resume the upload or request a presigned grant
+          // without double-charging quota, or the sender can DELETE the transfer.
+          return jsonErr(502, "storage_error");
         }
         // Downgrade gracefully to presigned in the same RTT so quota is never wasted on transient storage errors.
         const presignAtMs = Date.now();
@@ -1704,13 +1813,17 @@ export class MailboxDurableObject extends DurableObject<Env> {
         if (!isActive()) {
           return jsonErr(410, "gone");
         }
-        this.broadcastEvent(this.recordEvent({
-          event: "transfer_announced",
-          transfer_id: transferId,
-          envelope: env,
-          available_bitmap: tr.available_b64,
-          expires_at_ms: tr.expires_at_ms,
-        }));
+        const announcedEvt = this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec("UPDATE transfers_v2 SET direct_pending = 0 WHERE transfer_id = ?", transferId);
+          return this.recordEvent({
+            event: "transfer_announced",
+            transfer_id: transferId,
+            envelope: env,
+            available_bitmap: tr.available_b64,
+            expires_at_ms: tr.expires_at_ms,
+          });
+        });
+        this.broadcastEvent(announcedEvt);
         return Response.json({
           transfer_id: transferId,
           expires_at_ms: tr.expires_at_ms,
@@ -1748,6 +1861,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       const updatedB64 = encodeBitmap(bm);
       const { announcedEvt, readyEvt, notificationId } = this.ctx.storage.transactionSync(() => {
         this.saveChunkState(transferId, updatedB64, { "0": snapshot });
+        this.ctx.storage.sql.exec("UPDATE transfers_v2 SET direct_pending = 0 WHERE transfer_id = ?", transferId);
         this.clearFallbackCleanup(directKey);
         const notificationId = this.ctx.storage.sql.exec<{ notification_id: string }>(
           `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
