@@ -38,4 +38,6 @@ interface Env {
   RATE_LIMITER?: {
     limit(options: { key: string }): Promise<{ success: boolean }>;
   };
+
+  R2_BUCKET?: R2Bucket;
 }
