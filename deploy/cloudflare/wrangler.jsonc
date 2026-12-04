@@ -138,6 +138,12 @@
           "service": "uc-cloud"
         }
       ],
+      "r2_buckets": [
+        {
+          "binding": "R2_BUCKET",
+          "bucket_name": "uniclipboard-hyper-chunks"
+        }
+      ],
       "vars": {
         "RELAY_ORIGIN": "https://relay.uniclipboard.app",
         "CLOUD_VERIFY_URL": "https://cloud.uniclipboard.app/api/relay/v2/keys/verify",

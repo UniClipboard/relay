@@ -122,10 +122,23 @@ export function loadS3ConfigFromEnv(env: Env): S3Config | null {
 export class S3Client {
   private readonly endpointUrl: URL;
   private readonly publicEndpointUrl: URL;
+  private readonly signingKeys = new Map<string, Promise<Uint8Array>>();
 
-  constructor(private readonly cfg: S3Config) {
+  constructor(
+    private readonly cfg: S3Config,
+    private readonly r2?: R2Bucket
+  ) {
     this.endpointUrl = parseEndpointUrl(cfg.endpoint);
     this.publicEndpointUrl = cfg.publicEndpoint ? parseEndpointUrl(cfg.publicEndpoint) : this.endpointUrl;
+  }
+
+  private signingKey(dateStamp: string): Promise<Uint8Array> {
+    let cached = this.signingKeys.get(dateStamp);
+    if (!cached) {
+      cached = deriveSigningKey(this.cfg.secretAccessKey, dateStamp, this.cfg.region, "s3");
+      this.signingKeys.set(dateStamp, cached);
+    }
+    return cached;
   }
 
   get presignTtlSec(): number {
@@ -180,7 +193,7 @@ export class S3Client {
       bytesToHex(await sha256(utf8Bytes(canonicalRequest))),
     ].join("\n");
 
-    const keyBytes = await deriveSigningKey(this.cfg.secretAccessKey, dateStamp, this.cfg.region, "s3");
+    const keyBytes = await this.signingKey(dateStamp);
     const sig = bytesToHex(await hmacSha256(keyBytes, utf8Bytes(stringToSign)));
     const url = `${scheme}://${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${sig}`;
 
@@ -192,6 +205,14 @@ export class S3Client {
   }
 
   async headObject(key: string, nowMs = Date.now()): Promise<ObjectMeta | null> {
+    if (this.r2) {
+      const obj = await this.r2.head(key);
+      if (!obj) return null;
+      return {
+        size: obj.size,
+        etag: obj.etag.replace(/^"|"$/g, ""),
+      };
+    }
     const resp = await this.signedFetch("HEAD", key, nowMs);
     if (resp.status === 404) return null;
     if (!resp.ok) {
@@ -205,15 +226,48 @@ export class S3Client {
     };
   }
 
-  async putObject(key: string, body: Uint8Array, digest: Uint8Array, nowMs = Date.now()): Promise<void> {
+  async putObject(
+    key: string,
+    body: Uint8Array,
+    digest: Uint8Array,
+    nowMs = Date.now(),
+    timeoutMs = STORAGE_REQUEST_TIMEOUT_MS
+  ): Promise<string> {
+    if (this.r2) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const putPromise = this.r2.put(key, body, { sha256: bytesToHex(digest) });
+      // Prevent unhandled rejection if r2.put() settles after the deadline has elapsed;
+      // callers keep fallback cleanup queued on status 408 to delete any late-created object.
+      void putPromise.then(() => undefined, () => undefined);
+      try {
+        const obj = await Promise.race([
+          putPromise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new S3Error("R2 PUT timed out", 408)), timeoutMs);
+          }),
+        ]);
+        if (!obj) {
+          throw new S3Error("R2 PUT returned no object", 502);
+        }
+        return obj.etag.replace(/^"|"$/g, "");
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
     const resp = await this.signedFetch("PUT", key, nowMs, { "x-amz-content-sha256": bytesToHex(digest) }, body);
+    const etag = (resp.headers.get("ETag") ?? "").replace(/^"|"$/g, "");
     await resp.body?.cancel();
     if (!resp.ok) {
       throw new S3Error(`S3 PUT failed with status ${resp.status}`, resp.status);
     }
+    return etag;
   }
 
   async deleteObject(key: string, nowMs = Date.now()): Promise<void> {
+    if (this.r2) {
+      await this.r2.delete(key);
+      return;
+    }
     const resp = await this.signedFetch("DELETE", key, nowMs);
     if (resp.status === 404 || resp.ok) {
       return;
@@ -279,7 +333,7 @@ export class S3Client {
       bytesToHex(await sha256(utf8Bytes(canonicalRequest))),
     ].join("\n");
 
-    const keyBytes = await deriveSigningKey(this.cfg.secretAccessKey, dateStamp, this.cfg.region, "s3");
+    const keyBytes = await this.signingKey(dateStamp);
     const sig = bytesToHex(await hmacSha256(keyBytes, utf8Bytes(stringToSign)));
     const authHeader = `AWS4-HMAC-SHA256 Credential=${this.cfg.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${sig}`;
 

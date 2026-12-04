@@ -60,13 +60,16 @@ const RESERVED_UPLOAD_CLEANUP_GRACE_MS = 60_000;
 const NOTIFICATION_RETRY_MS = 1_000;
 const MAX_NOTIFICATION_RETRY_MS = 30_000;
 const MAX_INLINE_CIPHERTEXT_BYTES = 64 * 1024;
+const MAX_DIRECT_CIPHERTEXT_BYTES = SINGLE_CHUNK_THRESHOLD + GCM_TAG_SIZE;
 const MAX_MAILBOX_INLINE_BYTES = 1024 * 1024;
 const RESERVED_QUOTA_RETRY_MS = 1_000;
 const MAX_RESERVED_QUOTA_RETRY_MS = 60_000;
 const MAX_PRE_CANCELS_PER_SENDER = 128;
 const MAX_PRE_CANCELS_PER_MAILBOX = 4096;
 const INLINE_CONTENT_TYPE = "application/vnd.unic.relay-inline-v1";
+const DIRECT_CONTENT_TYPE = "application/vnd.unic.relay-direct-v1";
 const INLINE_CAP_HEADER = "X-Unic-Relay-Inline-Max-Bytes";
+const DIRECT_CAP_HEADER = "X-Unic-Relay-Direct-Max-Bytes";
 const INLINE_SUB_HEADER = "X-Unic-Relay-Subscription-ID";
 // An empty base64url availability bitmap contains only A characters.
 const HAS_AVAILABLE_CHUNKS = "t.available_b64 GLOB '*[^A]*'";
@@ -95,10 +98,11 @@ type TransferRow = {
   total_ciphertext_bytes: number;
   expires_at_ms: number;
   storage_profile: string;
+  direct_pending: number;
 };
 
 type CommittedChunk = { size: number; key: string; etag: string; fallback?: true };
-type FallbackChunk = { size: number; key: string; fallback: true };
+type FallbackChunk = { size: number; key: string; fallback: true; staged_etag?: string };
 type InlineChunkMeta = { size: number; inline: true };
 type ChunkSizes = Record<string, number | CommittedChunk | FallbackChunk | InlineChunkMeta>;
 type FallbackCleanupRow = { object_key: string; storage_profile: string; deadline_ms: number };
@@ -211,7 +215,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
         chunk_size INTEGER NOT NULL,
         total_ciphertext_bytes INTEGER NOT NULL,
         expires_at_ms INTEGER NOT NULL,
-        storage_profile TEXT NOT NULL DEFAULT 'global'
+        storage_profile TEXT NOT NULL DEFAULT 'global',
+        direct_pending INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS nonces (
         nonce TEXT PRIMARY KEY,
@@ -288,6 +293,11 @@ export class MailboxDurableObject extends DurableObject<Env> {
         "ALTER TABLE transfers_v2 ADD COLUMN storage_profile TEXT NOT NULL DEFAULT 'global'"
       );
     }
+    if (!cols.some((c) => c.name === "direct_pending")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE transfers_v2 ADD COLUMN direct_pending INTEGER NOT NULL DEFAULT 0"
+      );
+    }
 
     const resCols = this.ctx.storage.sql
       .exec<{ name: string }>("PRAGMA table_info(transfer_reservations)")
@@ -315,7 +325,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
   private getS3ClientForProfile(profile: StorageProfile): S3Client | null {
     const cfg = loadS3ConfigForProfile(this.env, profile);
     if (!cfg) return null;
-    return new S3Client(cfg);
+    const r2 = profile === "global" && hasS3Profile(this.env, "global") ? this.env.R2_BUCKET : undefined;
+    return new S3Client(cfg, r2);
   }
 
   private async deleteStoredTransfer(
@@ -475,37 +486,31 @@ export class MailboxDurableObject extends DurableObject<Env> {
   }
 
   private async scheduleNextAlarm(): Promise<void> {
-    const tRows = this.ctx.storage.sql
-      .exec<{ m: number | null }>("SELECT MIN(expires_at_ms) AS m FROM transfers_v2")
-      .toArray();
-    const nRows = this.ctx.storage.sql
-      .exec<{ m: number | null }>("SELECT MIN(expires_at_ms) AS m FROM nonces")
-      .toArray();
-
     const candidates: number[] = [];
-    if (tRows.length > 0 && tRows[0].m !== null) candidates.push(tRows[0].m);
-    if (nRows.length > 0 && nRows[0].m !== null) candidates.push(nRows[0].m);
-    const cleanupDue = this.ctx.storage.sql
-      .exec<{ m: number | null }>("SELECT MIN(next_attempt_ms) AS m FROM fallback_cleanup").one().m;
-    if (cleanupDue !== null) candidates.push(cleanupDue);
-    const reservationExpiry = this.ctx.storage.sql
-      .exec<{ m: number | null }>(
-        "SELECT MIN(expires_at_ms) AS m FROM transfer_reservations WHERE expires_at_ms > 0"
+    const row = this.ctx.storage.sql
+      .exec<{
+        t: number | null;
+        n: number | null;
+        f: number | null;
+        r: number | null;
+        rt: number | null;
+        rc: number | null;
+      }>(
+        `SELECT
+           (SELECT MIN(expires_at_ms) FROM transfers_v2) AS t,
+           (SELECT MIN(expires_at_ms) FROM nonces) AS n,
+           (SELECT MIN(next_attempt_ms) FROM fallback_cleanup) AS f,
+           (SELECT MIN(expires_at_ms) FROM transfer_reservations WHERE expires_at_ms > 0) AS r,
+           (SELECT MIN(CASE
+             WHEN next_attempt_ms IS NOT NULL THEN next_attempt_ms
+             WHEN terminal = 1 THEN retain_until_ms
+             ELSE expires_at_ms END) FROM reserved_transfers) AS rt,
+           (SELECT MIN(expires_at_ms) FROM reserved_cancellations) AS rc`
       )
-      .one().m;
-    if (reservationExpiry !== null) candidates.push(reservationExpiry);
-    const reservedDue = this.ctx.storage.sql.exec<{ m: number | null }>(
-      `SELECT MIN(CASE
-         WHEN next_attempt_ms IS NOT NULL THEN next_attempt_ms
-         WHEN terminal = 1 THEN retain_until_ms
-         ELSE expires_at_ms END) AS m
-       FROM reserved_transfers`
-    ).one().m;
-    if (reservedDue !== null) candidates.push(reservedDue);
-    const preCancelDue = this.ctx.storage.sql.exec<{ m: number | null }>(
-      "SELECT MIN(expires_at_ms) AS m FROM reserved_cancellations"
-    ).one().m;
-    if (preCancelDue !== null) candidates.push(preCancelDue);
+      .one();
+    for (const v of [row.t, row.n, row.f, row.r, row.rt, row.rc]) {
+      if (v !== null) candidates.push(v);
+    }
     if (this.notificationWebSockets().length > 0) {
       const { m } = this.ctx.storage.sql.exec<{ m: number | null }>(
         `SELECT MIN(n.next_attempt_ms) AS m FROM notifications n
@@ -704,11 +709,11 @@ export class MailboxDurableObject extends DurableObject<Env> {
     key = `${uploadKey}/committed/${crypto.randomUUID()}`
   ): Promise<CommittedChunk> {
     // No upload grant can write this key, including grants issued before the commit.
+    // Conditional CopyObject (x-amz-copy-source-if-match) atomically verifies meta.etag
+    // and therefore meta.size without a redundant post-copy HEAD round-trip.
     try {
       await timeRelayStep("storage_snapshot_copy", () => s3.copyObject(uploadKey, key, meta.etag));
-      const snapshot = await timeRelayStep("storage_snapshot_head", () => s3.headObject(key));
-      if (snapshot?.size !== meta.size) throw new Error("Chunk size changed during copy");
-      return { size: snapshot.size, key, etag: meta.etag };
+      return { size: meta.size, key, etag: meta.etag };
     } catch (error) {
       await s3.deleteObject(key).catch(() => undefined);
       throw error;
@@ -981,6 +986,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     }
     const headers = new Headers(resp.headers);
     headers.set(INLINE_CAP_HEADER, String(MAX_INLINE_CIPHERTEXT_BYTES));
+    headers.set(DIRECT_CAP_HEADER, String(MAX_DIRECT_CIPHERTEXT_BYTES));
     return new Response(resp.body, {
       status: resp.status,
       statusText: resp.statusText,
@@ -1145,310 +1151,560 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
     const rawContentType = (request.headers.get("Content-Type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
     const isInlineReq = rawContentType === INLINE_CONTENT_TYPE;
+    const isDirectReq = rawContentType === DIRECT_CONTENT_TYPE;
     if (releasable && rawContentType !== "application/json") return jsonErr(415, "unsupported_media_type");
 
-    let env: Envelope;
-    let inlineCt: Uint8Array | null = null;
-    if (isInlineReq) {
-      const frameBody = await readLimited(request.body, MAX_ENVELOPE_JSON_BYTES + MAX_INLINE_CIPHERTEXT_BYTES + 4);
-      if (frameBody === null) return jsonErr(413, "payload_too_large");
-      const decoded = decodeSingleFrame(frameBody);
-      if (!decoded) return jsonErr(400, "invalid_inline_frame");
-      env = decoded.envelope;
-      inlineCt = decoded.ciphertext;
-    } else {
-      const body = await readLimited(request.body, MAX_ENVELOPE_JSON_BYTES);
-      if (body === null) return jsonErr(413, "envelope_too_large");
-
-      try {
-        env = JSON.parse(new TextDecoder().decode(body)) as Envelope;
-      } catch {
-        return jsonErr(400, "invalid_json");
+    let reservedDirectBudget = 0;
+    if (isDirectReq) {
+      if (MAX_DIRECT_CIPHERTEXT_BYTES > FALLBACK_UPLOAD_BUDGET - this.fallbackUploadBytes) {
+        return Response.json({ error: "upload_busy" }, { status: 429, headers: { "Retry-After": "1" } });
       }
+      reservedDirectBudget = MAX_DIRECT_CIPHERTEXT_BYTES;
+      this.fallbackUploadBytes += reservedDirectBudget;
     }
 
-    const rawInternalMax = request.headers.get("X-Internal-Max-Transfer-Bytes");
-    const senderMaxBytes = this.effectiveSenderMaxBytes(sender, rawInternalMax);
-    const effectiveMaxBytes = releasable
-      ? Math.min(senderMaxBytes, SINGLE_CHUNK_THRESHOLD + GCM_TAG_SIZE)
-      : senderMaxBytes;
+    try {
+      let env: Envelope;
+      let inlineCt: Uint8Array | null = null;
+      let directCt: Uint8Array | null = null;
+      let directDigest: Uint8Array | null = null;
+      if (isInlineReq || isDirectReq) {
+        const maxCtBytes = isDirectReq ? MAX_DIRECT_CIPHERTEXT_BYTES : MAX_INLINE_CIPHERTEXT_BYTES;
+        const frameBody = await readLimited(request.body, MAX_ENVELOPE_JSON_BYTES + maxCtBytes + 4);
+        if (frameBody === null) return jsonErr(413, "payload_too_large");
+        const decoded = decodeSingleFrame(frameBody);
+        if (!decoded) return jsonErr(400, isDirectReq ? "invalid_direct_frame" : "invalid_inline_frame");
+        env = decoded.envelope;
+        if (isDirectReq) {
+          directCt = decoded.ciphertext;
+        } else {
+          inlineCt = decoded.ciphertext;
+        }
+      } else {
+        const body = await readLimited(request.body, MAX_ENVELOPE_JSON_BYTES);
+        if (body === null) return jsonErr(413, "envelope_too_large");
 
-    const nowMs = Date.now();
-    const validated = this.validateEnvelope(env, effectiveMaxBytes, nowMs);
-    if (validated instanceof Response) return validated;
-    if (releasable) {
-      if (env.total_chunks !== 1) return jsonErr(400, "invalid_chunk_count");
-      if (env.total_ciphertext_bytes > env.chunk_size + GCM_TAG_SIZE) return jsonErr(400, "size_mismatch");
-      if (!Number.isSafeInteger(env.expires_ms) || env.expires_ms <= 0 || env.expires_ms > nowMs + this.maxTtlMs) {
-        return jsonErr(400, "invalid_expiry");
+        try {
+          env = JSON.parse(new TextDecoder().decode(body)) as Envelope;
+        } catch {
+          return jsonErr(400, "invalid_json");
+        }
       }
-    }
 
-    if (inlineCt !== null) {
-      if (env.total_chunks !== 1) return jsonErr(400, "invalid_chunk_count");
-      if (inlineCt.byteLength > MAX_INLINE_CIPHERTEXT_BYTES) return jsonErr(413, "payload_too_large");
-      if (
-        inlineCt.byteLength === 0 ||
-        inlineCt.byteLength !== env.total_ciphertext_bytes ||
-        inlineCt.byteLength > env.chunk_size + GCM_TAG_SIZE
-      ) {
-        return jsonErr(400, "size_mismatch");
-      }
-      const expectedHash = base64UrlDecode(env.chunk_hashes[0]);
-      const actualHash = await sha256(inlineCt);
-      if (!expectedHash || !timingSafeEqualBytes(actualHash, expectedHash)) {
-        return jsonErr(400, "chunk_hash_mismatch");
-      }
-    }
+      const rawInternalMax = request.headers.get("X-Internal-Max-Transfer-Bytes");
+      const senderMaxBytes = this.effectiveSenderMaxBytes(sender, rawInternalMax);
+      const effectiveMaxBytes = releasable
+        ? Math.min(senderMaxBytes, SINGLE_CHUNK_THRESHOLD + GCM_TAG_SIZE)
+        : senderMaxBytes;
 
-    const payloadHash = bytesToHex(await sha256(utf8Bytes(JSON.stringify(env))));
-    this.sweepExpired(mailboxId, nowMs);
-
-    // Serialize transfer creation while Cloud commits the quota reservation.
-    return this.ctx.blockConcurrencyWhile(async () => {
-      const signingAtMs = Date.now();
-      // Re-read sender authorization & max_bytes inside the creation barrier after reading request.body,
-      // before any quota charge, DB write, presigning, or SSE event.
-      const currentSender = this.readSender(sender.token_hash);
-      if (!currentSender) return jsonErr(403, "forbidden");
-      const barrierValidated = this.validateEnvelope(
-        env,
-        this.effectiveSenderMaxBytes(currentSender, rawInternalMax),
-        signingAtMs
-      );
-      if (barrierValidated instanceof Response) return barrierValidated;
-      this.sweepExpiredReservations(signingAtMs);
+      const nowMs = Date.now();
+      const validated = this.validateEnvelope(env, effectiveMaxBytes, nowMs);
+      if (validated instanceof Response) return validated;
       if (releasable) {
-        return this.createReservedTransfer(request, mailboxId, env, sender, payloadHash, storageProfile, s3, signingAtMs);
-      }
-      if (this.deletingTransfers.has(env.transfer_id) || this.getTransfer(env.transfer_id) ||
-          this.getReservedTransfer(env.transfer_id)) {
-        return jsonErr(409, "already_exists");
-      }
-
-      if (this.activeTransferCount() >= this.maxTransfers) return jsonErr(429, "mailbox_full");
-
-      const cloudSubject = request.headers.get("X-Internal-Cloud-Subject")?.trim() || null;
-      const authorityEpochHeader = request.headers.get("X-Internal-Authority-Epoch")?.trim() || null;
-      const cloudKeyHash = request.headers.get("X-Internal-Cloud-Key-Hash")?.trim() || null;
-      const isLocalRelayMode = authorityEpochHeader !== null;
-      const isManagedTransfer = Boolean(cloudSubject || cloudKeyHash);
-      let appliedMonthStart: number | null = null;
-
-      if (!isManagedTransfer &&
-          this.ctx.storage.sql.exec(
-            "SELECT 1 FROM transfer_reservations WHERE transfer_id = ? AND status <> 'unmetered'", env.transfer_id
-          ).toArray().length) {
-        return jsonErr(409, "already_exists");
+        if (env.total_chunks !== 1) return jsonErr(400, "invalid_chunk_count");
+        if (env.total_ciphertext_bytes > env.chunk_size + GCM_TAG_SIZE) return jsonErr(400, "size_mismatch");
+        if (!Number.isSafeInteger(env.expires_ms) || env.expires_ms <= 0 || env.expires_ms > nowMs + this.maxTtlMs) {
+          return jsonErr(400, "invalid_expiry");
+        }
       }
 
-      if (isManagedTransfer) {
-        let authorityEpoch = 0;
-        if (isLocalRelayMode) {
-          if (!this.env.ACCOUNT_DO) return jsonErr(503, "quota_unavailable");
-          authorityEpoch = Number.parseInt(authorityEpochHeader, 10);
-          if (!cloudSubject || !Number.isSafeInteger(authorityEpoch) || authorityEpoch < 0) {
-            return Response.json(
-              { error: "quota_handoff_in_progress" },
-              { status: 503, headers: { "Retry-After": "5" } }
+      const frameCt = directCt ?? inlineCt;
+      if (frameCt !== null) {
+        const maxCtBytes = directCt !== null ? MAX_DIRECT_CIPHERTEXT_BYTES : MAX_INLINE_CIPHERTEXT_BYTES;
+        if (env.total_chunks !== 1) return jsonErr(400, "invalid_chunk_count");
+        if (frameCt.byteLength > maxCtBytes) return jsonErr(413, "payload_too_large");
+        if (
+          frameCt.byteLength === 0 ||
+          (directCt !== null && frameCt.byteLength < GCM_TAG_SIZE) ||
+          frameCt.byteLength !== env.total_ciphertext_bytes ||
+          frameCt.byteLength > env.chunk_size + GCM_TAG_SIZE
+        ) {
+          return jsonErr(400, "size_mismatch");
+        }
+        const expectedHash = base64UrlDecode(env.chunk_hashes[0]);
+        const actualHash = await sha256(frameCt);
+        if (!expectedHash || !timingSafeEqualBytes(actualHash, expectedHash)) {
+          return jsonErr(400, "chunk_hash_mismatch");
+        }
+        if (directCt !== null) {
+          directDigest = actualHash;
+        }
+      }
+
+      const envJson = JSON.stringify(env);
+      const payloadHash = bytesToHex(await sha256(utf8Bytes(envJson)));
+      this.sweepExpired(mailboxId, nowMs);
+
+      type DirectUploadHandoff = {
+        kind: "direct_upload";
+        tr: TransferRow;
+        directKey: string;
+        operations: Map<number, Promise<void> | null>;
+        s3: S3Client;
+      };
+
+      // Serialize transfer creation while Cloud commits the quota reservation.
+      const barrierResult = await this.ctx.blockConcurrencyWhile<Response | DirectUploadHandoff>(async () => {
+        const signingAtMs = Date.now();
+        // Re-read sender authorization & max_bytes inside the creation barrier after reading request.body,
+        // before any quota charge, DB write, presigning, or SSE event.
+        const currentSender = this.readSender(sender.token_hash);
+        if (!currentSender) return jsonErr(403, "forbidden");
+        const barrierValidated = this.validateEnvelope(
+          env,
+          this.effectiveSenderMaxBytes(currentSender, rawInternalMax),
+          signingAtMs
+        );
+        if (barrierValidated instanceof Response) return barrierValidated;
+        this.sweepExpiredReservations(signingAtMs);
+        if (releasable) {
+          return this.createReservedTransfer(request, mailboxId, env, sender, payloadHash, storageProfile, s3, signingAtMs);
+        }
+        if (this.deletingTransfers.has(env.transfer_id) || this.getReservedTransfer(env.transfer_id)) {
+          return jsonErr(409, "already_exists");
+        }
+        const existingTransfer = this.getTransfer(env.transfer_id);
+        if (existingTransfer) {
+          if (
+            existingTransfer.direct_pending !== 1 ||
+            this.chunkOperations.has(env.transfer_id) ||
+            existingTransfer.sender_hash !== currentSender.token_hash ||
+            existingTransfer.envelope_json !== envJson ||
+            inlineCt !== null
+          ) {
+            return jsonErr(409, "already_exists");
+          }
+          if (existingTransfer.expires_at_ms <= signingAtMs) {
+            return jsonErr(400, "expired");
+          }
+          const existingRes = this.ctx.storage.sql
+            .exec<{ subject: string; key_hash: string; status: string }>(
+              "SELECT subject, key_hash, status FROM transfer_reservations WHERE transfer_id = ?",
+              env.transfer_id
+            )
+            .toArray()[0];
+          if (existingRes && existingRes.status !== "unmetered") {
+            const retryCloudSubject = request.headers.get("X-Internal-Cloud-Subject")?.trim() || null;
+            const retryCloudKeyHash = request.headers.get("X-Internal-Cloud-Key-Hash")?.trim() || null;
+            const storedIsAlias =
+              existingRes.subject === "" ||
+              existingRes.subject.startsWith("keyhash:") ||
+              existingRes.subject === existingRes.key_hash ||
+              (retryCloudKeyHash !== null && existingRes.subject === retryCloudKeyHash);
+            const identityMatches =
+              retryCloudSubject && !storedIsAlias
+                ? existingRes.subject === retryCloudSubject
+                : retryCloudKeyHash
+                  ? existingRes.key_hash === retryCloudKeyHash ||
+                    existingRes.subject === retryCloudKeyHash ||
+                    existingRes.subject === `keyhash:${retryCloudKeyHash}`
+                  : false;
+            if (!identityMatches) {
+              return jsonErr(409, "already_exists");
+            }
+          }
+
+          const existingProfile = parseStorageProfile(existingTransfer.storage_profile);
+          const existingS3 = this.getS3ClientForProfile(existingProfile);
+          if (!existingS3) return jsonErr(503, "s3_not_configured");
+
+          if (directCt !== null) {
+            const startedAtMs = Date.now();
+            const directKey = `${existingS3.objectKey(mailboxId, env.transfer_id, 0)}/direct/${crypto.randomUUID()}`;
+            this.queueObjectCleanup(
+              directKey,
+              existingProfile,
+              startedAtMs + FALLBACK_CLEANUP_RETRY_MS,
+              startedAtMs + FALLBACK_CLEANUP_WINDOW_MS
             );
+            await this.scheduleNextAlarm();
+            const operations = new Map<number, Promise<void> | null>([[0, null]]);
+            this.chunkOperations.set(env.transfer_id, operations);
+            this.fallbackWrites.add(directKey);
+            return { kind: "direct_upload", tr: existingTransfer, directKey, operations, s3: existingS3 };
+          }
+
+          const presignAtMs = Date.now();
+          const presignTtl = this.presignTtlFor(presignAtMs, existingTransfer.expires_at_ms, existingS3.presignTtlSec);
+          const signed = await existingS3.presignPut(
+            existingS3.objectKey(mailboxId, env.transfer_id, 0),
+            presignTtl,
+            presignAtMs
+          );
+          if (Date.now() >= existingTransfer.expires_at_ms) {
+            return jsonErr(400, "expired");
+          }
+          const announcedEvt = this.ctx.storage.transactionSync(() => {
+            this.ctx.storage.sql.exec("UPDATE transfers_v2 SET direct_pending = 0 WHERE transfer_id = ?", env.transfer_id);
+            return this.recordEvent({
+              event: "transfer_announced",
+              transfer_id: env.transfer_id,
+              envelope: env,
+              available_bitmap: existingTransfer.available_b64,
+              expires_at_ms: existingTransfer.expires_at_ms,
+            });
+          });
+          this.broadcastEvent(announcedEvt);
+          return Response.json({
+            transfer_id: env.transfer_id,
+            expires_at_ms: existingTransfer.expires_at_ms,
+            max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
+            upload_mode: "presigned",
+            upload_urls: [{ index: 0, ...signed }],
+            ...(new URL(request.url).origin === OFFICIAL_RELAY_ORIGIN && { relay_upload_fallback: true }),
+          });
+        }
+
+        if (this.activeTransferCount() >= this.maxTransfers) return jsonErr(429, "mailbox_full");
+
+        const cloudSubject = request.headers.get("X-Internal-Cloud-Subject")?.trim() || null;
+        const authorityEpochHeader = request.headers.get("X-Internal-Authority-Epoch")?.trim() || null;
+        const cloudKeyHash = request.headers.get("X-Internal-Cloud-Key-Hash")?.trim() || null;
+        const isLocalRelayMode = authorityEpochHeader !== null;
+        const isManagedTransfer = Boolean(cloudSubject || cloudKeyHash);
+        let appliedMonthStart: number | null = null;
+
+        if (!isManagedTransfer &&
+            this.ctx.storage.sql.exec(
+              "SELECT 1 FROM transfer_reservations WHERE transfer_id = ? AND status <> 'unmetered'", env.transfer_id
+            ).toArray().length) {
+          return jsonErr(409, "already_exists");
+        }
+
+        if (isManagedTransfer) {
+          let authorityEpoch = 0;
+          if (isLocalRelayMode) {
+            if (!this.env.ACCOUNT_DO) return jsonErr(503, "quota_unavailable");
+            authorityEpoch = Number.parseInt(authorityEpochHeader, 10);
+            if (!cloudSubject || !Number.isSafeInteger(authorityEpoch) || authorityEpoch < 0) {
+              return Response.json(
+                { error: "quota_handoff_in_progress" },
+                { status: 503, headers: { "Retry-After": "5" } }
+              );
+            }
+          }
+
+          type TransferReservationRow = {
+            reservation_id: string;
+            subject: string;
+            key_hash: string;
+            bytes: number;
+            status: string;
+            payload_hash: string;
+          };
+          const existingRes = this.ctx.storage.sql
+            .exec<TransferReservationRow>(
+              "SELECT reservation_id, subject, key_hash, bytes, status, payload_hash FROM transfer_reservations WHERE transfer_id = ?",
+              env.transfer_id
+            )
+            .toArray()[0];
+
+          let reservationId: string;
+          if (existingRes) {
+            if (existingRes.status !== "reserving") {
+              return jsonErr(409, "already_exists");
+            }
+            const storedIsAlias =
+              existingRes.subject === "" ||
+              existingRes.subject.startsWith("keyhash:") ||
+              existingRes.subject === existingRes.key_hash ||
+              (cloudKeyHash !== null && existingRes.subject === cloudKeyHash);
+            const identityMatches =
+              cloudSubject && !storedIsAlias
+                ? existingRes.subject === cloudSubject
+                : cloudKeyHash
+                  ? existingRes.key_hash === cloudKeyHash ||
+                    existingRes.subject === cloudKeyHash ||
+                    existingRes.subject === `keyhash:${cloudKeyHash}`
+                  : false;
+            if (
+              !identityMatches ||
+              existingRes.bytes !== env.total_ciphertext_bytes ||
+              (existingRes.payload_hash !== "" && existingRes.payload_hash !== payloadHash)
+            ) {
+              await this.scheduleNextAlarm();
+              return jsonErr(409, "already_exists");
+            }
+            if (cloudSubject && storedIsAlias) {
+              this.ctx.storage.sql.exec(
+                `UPDATE transfer_reservations
+                 SET subject = ?, key_hash = CASE WHEN key_hash = '' THEN ? ELSE key_hash END
+                 WHERE transfer_id = ? AND status = 'reserving'`,
+                cloudSubject,
+                cloudKeyHash ?? "",
+                env.transfer_id
+              );
+            }
+            reservationId = existingRes.reservation_id;
+          } else {
+            reservationId = crypto.randomUUID();
+            const persistedSubject = cloudSubject ?? (cloudKeyHash ? `keyhash:${cloudKeyHash}` : "");
+            // Unconfirmed intent leaves month_start_ms = 0; only the authoritative debiting ledger sets billing month.
+            this.ctx.storage.sql.exec(
+              `INSERT INTO transfer_reservations (
+                transfer_id, reservation_id, subject, key_hash, month_start_ms, bytes, status, created_at_ms, expires_at_ms, payload_hash
+              ) VALUES (?, ?, ?, ?, 0, ?, 'reserving', ?, ?, ?)`,
+              env.transfer_id,
+              reservationId,
+              persistedSubject,
+              cloudKeyHash ?? "",
+              env.total_ciphertext_bytes,
+              signingAtMs,
+              validated.expiresAtMs,
+              payloadHash
+            );
+          }
+
+          if (isLocalRelayMode && cloudSubject) {
+            let reserveRes;
+            try {
+              const accountStub = this.env.ACCOUNT_DO!.get(this.env.ACCOUNT_DO!.idFromName(cloudSubject));
+              reserveRes = await accountStub.reserveQuota({
+                reservation_id: reservationId,
+                subject: cloudSubject,
+                bytes: env.total_ciphertext_bytes,
+                authority_epoch: authorityEpoch,
+                expires_at_ms: validated.expiresAtMs,
+              });
+            } catch {
+              // Keep 'reserving' record so client retry reuses reservation_id idempotently, and schedule expiry cleanup.
+              await this.scheduleNextAlarm();
+              return jsonErr(503, "quota_unavailable");
+            }
+
+            if (!reserveRes.reserved) {
+              // Only clear intent on definite uncharged rejections (429/413/403); keep 409/401/503/unknown.
+              if (reserveRes.status === 429 || reserveRes.status === 413 || reserveRes.status === 403) {
+                this.ctx.storage.sql.exec(
+                  "DELETE FROM transfer_reservations WHERE transfer_id = ? AND status = 'reserving'",
+                  env.transfer_id
+                );
+              }
+              await this.scheduleNextAlarm();
+              if (reserveRes.status === 429 || reserveRes.status === 503) {
+                const headers = new Headers();
+                if (reserveRes.retry_after_sec) headers.set("Retry-After", String(reserveRes.retry_after_sec));
+                return Response.json(
+                  {
+                    error:
+                      reserveRes.error ??
+                      (reserveRes.status === 503 ? "quota_handoff_in_progress" : "monthly_quota_exceeded"),
+                  },
+                  { status: reserveRes.status, headers }
+                );
+              }
+              return jsonErr(reserveRes.status || 403, reserveRes.error ?? "forbidden");
+            }
+            appliedMonthStart = reserveRes.month_start_ms ?? 0;
+          } else if (cloudKeyHash) {
+            const cloudRes = await reserveCloudTransfer(
+              this.env,
+              cloudKeyHash,
+              env.total_ciphertext_bytes,
+              reservationId
+            );
+            if (!cloudRes.ok) {
+              if (cloudRes.clearIntent) {
+                this.ctx.storage.sql.exec(
+                  "DELETE FROM transfer_reservations WHERE transfer_id = ? AND status = 'reserving'",
+                  env.transfer_id
+                );
+              }
+              await this.scheduleNextAlarm();
+              return cloudRes.response;
+            }
+            appliedMonthStart = cloudRes.monthStartMs ?? 0;
           }
         }
 
-        type TransferReservationRow = {
-          reservation_id: string;
-          subject: string;
-          key_hash: string;
-          bytes: number;
-          status: string;
-          payload_hash: string;
-        };
-        const existingRes = this.ctx.storage.sql
-          .exec<TransferReservationRow>(
-            "SELECT reservation_id, subject, key_hash, bytes, status, payload_hash FROM transfer_reservations WHERE transfer_id = ?",
-            env.transfer_id
-          )
-          .toArray()[0];
-
-        let reservationId: string;
-        if (existingRes) {
-          if (existingRes.status !== "reserving") {
-            return jsonErr(409, "already_exists");
-          }
-          const storedIsAlias =
-            existingRes.subject === "" ||
-            existingRes.subject.startsWith("keyhash:") ||
-            existingRes.subject === existingRes.key_hash ||
-            (cloudKeyHash !== null && existingRes.subject === cloudKeyHash);
-          const identityMatches =
-            cloudSubject && !storedIsAlias
-              ? existingRes.subject === cloudSubject
-              : cloudKeyHash
-                ? existingRes.key_hash === cloudKeyHash ||
-                  existingRes.subject === cloudKeyHash ||
-                  existingRes.subject === `keyhash:${cloudKeyHash}`
-                : false;
-          if (
-            !identityMatches ||
-            existingRes.bytes !== env.total_ciphertext_bytes ||
-            (existingRes.payload_hash !== "" && existingRes.payload_hash !== payloadHash)
-          ) {
-            await this.scheduleNextAlarm();
-            return jsonErr(409, "already_exists");
-          }
-          if (cloudSubject && storedIsAlias) {
+        const commitExpiredReservation = async () => {
+          if (isManagedTransfer && appliedMonthStart !== null) {
             this.ctx.storage.sql.exec(
               `UPDATE transfer_reservations
-               SET subject = ?, key_hash = CASE WHEN key_hash = '' THEN ? ELSE key_hash END
+               SET status = 'committed', month_start_ms = ?
                WHERE transfer_id = ? AND status = 'reserving'`,
+              appliedMonthStart,
+              env.transfer_id
+            );
+            await this.scheduleNextAlarm();
+          }
+        };
+
+        const markReservationCommittedSql = () => {
+          if (!isManagedTransfer) {
+            // Preserve legacy unmetered recreation, but fence a switch to quota-backed creation.
+            this.ctx.storage.sql.exec(
+              `INSERT OR REPLACE INTO transfer_reservations (
+                transfer_id, reservation_id, subject, month_start_ms, bytes, status, created_at_ms, expires_at_ms, payload_hash
+              ) VALUES (?, '', '', 0, ?, 'unmetered', ?, ?, ?)`,
+              env.transfer_id, env.total_ciphertext_bytes, signingAtMs, validated.expiresAtMs, payloadHash
+            );
+          }
+          if (isManagedTransfer && appliedMonthStart !== null) {
+            this.ctx.storage.sql.exec(
+              `UPDATE transfer_reservations
+               SET status = 'committed',
+                   subject = CASE WHEN ? IS NOT NULL THEN ? ELSE subject END,
+                   key_hash = CASE WHEN key_hash = '' AND ? IS NOT NULL THEN ? ELSE key_hash END,
+                   month_start_ms = ?,
+                   expires_at_ms = ?
+               WHERE transfer_id = ?`,
               cloudSubject,
-              cloudKeyHash ?? "",
+              cloudSubject,
+              cloudKeyHash,
+              cloudKeyHash,
+              appliedMonthStart,
+              validated.expiresAtMs,
               env.transfer_id
             );
           }
-          reservationId = existingRes.reservation_id;
-        } else {
-          reservationId = crypto.randomUUID();
-          const persistedSubject = cloudSubject ?? (cloudKeyHash ? `keyhash:${cloudKeyHash}` : "");
-          // Unconfirmed intent leaves month_start_ms = 0; only the authoritative debiting ledger sets billing month.
-          this.ctx.storage.sql.exec(
-            `INSERT INTO transfer_reservations (
-              transfer_id, reservation_id, subject, key_hash, month_start_ms, bytes, status, created_at_ms, expires_at_ms, payload_hash
-            ) VALUES (?, ?, ?, ?, 0, ?, 'reserving', ?, ?, ?)`,
-            env.transfer_id,
-            reservationId,
-            persistedSubject,
-            cloudKeyHash ?? "",
-            env.total_ciphertext_bytes,
-            signingAtMs,
-            validated.expiresAtMs,
-            payloadHash
-          );
+        };
+
+        if (Date.now() >= validated.expiresAtMs) {
+          await commitExpiredReservation();
+          return jsonErr(400, "expired");
         }
 
-        if (isLocalRelayMode && cloudSubject) {
-          let reserveRes;
-          try {
-            const accountStub = this.env.ACCOUNT_DO!.get(this.env.ACCOUNT_DO!.idFromName(cloudSubject));
-            reserveRes = await accountStub.reserveQuota({
-              reservation_id: reservationId,
-              subject: cloudSubject,
-              bytes: env.total_ciphertext_bytes,
-              authority_epoch: authorityEpoch,
+        // Single-RTT edge direct upload: persist transfer metadata and cleanup guard inside the barrier,
+        // then release the barrier before streaming ciphertext to R2/S3.
+        if (directCt !== null && directDigest !== null) {
+          const startedAtMs = Date.now();
+          const availableB64 = encodeBitmap(newBitmap(1));
+          const directKey = `${s3.objectKey(mailboxId, env.transfer_id, 0)}/direct/${crypto.randomUUID()}`;
+          const tr: TransferRow = {
+            transfer_id: env.transfer_id,
+            sender_hash: sender.token_hash,
+            envelope_json: envJson,
+            chunk_sizes_json: "{}",
+            available_b64: availableB64,
+            total_chunks: env.total_chunks,
+            chunk_size: env.chunk_size,
+            total_ciphertext_bytes: env.total_ciphertext_bytes,
+            expires_at_ms: validated.expiresAtMs,
+            storage_profile: storageProfile,
+            direct_pending: 1,
+          };
+          this.ctx.storage.transactionSync(() => {
+            this.ctx.storage.sql.exec(
+              `INSERT INTO transfers_v2 (
+                transfer_id, sender_hash, envelope_json, chunk_sizes_json,
+                available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile, direct_pending
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              tr.transfer_id,
+              tr.sender_hash,
+              tr.envelope_json,
+              tr.chunk_sizes_json,
+              tr.available_b64,
+              tr.total_chunks,
+              tr.chunk_size,
+              tr.total_ciphertext_bytes,
+              tr.expires_at_ms,
+              tr.storage_profile,
+              tr.direct_pending
+            );
+            markReservationCommittedSql();
+            this.queueObjectCleanup(
+              directKey,
+              storageProfile,
+              startedAtMs + FALLBACK_CLEANUP_RETRY_MS,
+              startedAtMs + FALLBACK_CLEANUP_WINDOW_MS
+            );
+          });
+          await this.scheduleNextAlarm();
+          const operations = new Map<number, Promise<void> | null>([[0, null]]);
+          this.chunkOperations.set(env.transfer_id, operations);
+          this.fallbackWrites.add(directKey);
+          return { kind: "direct_upload", tr, directKey, operations, s3 };
+        }
+
+        // Decide inline vs presigned only AFTER quota wait finishes, and re-verify at commit instant.
+        if (inlineCt !== null && inlineCt.byteLength <= MAX_INLINE_CIPHERTEXT_BYTES && this.canDeliverInlineNow()) {
+          const inlineBm = newBitmap(1);
+          setBit(inlineBm, 0);
+          const inlineAvailableB64 = encodeBitmap(inlineBm);
+          const inlineResult = this.ctx.storage.transactionSync(() => {
+            if (!this.canDeliverInlineNow()) return null;
+            const usedInline = this.ctx.storage.sql
+              .exec<{ u: number }>("SELECT COALESCE(SUM(LENGTH(ciphertext)), 0) AS u FROM inline_chunks")
+              .one().u;
+            if (usedInline + inlineCt.byteLength > MAX_MAILBOX_INLINE_BYTES) return null;
+
+            const committedAtMs = Date.now();
+            this.ctx.storage.sql.exec(
+              `INSERT INTO transfers_v2 (
+                transfer_id, sender_hash, envelope_json, chunk_sizes_json,
+                available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              env.transfer_id,
+              sender.token_hash,
+              envJson,
+              JSON.stringify({ "0": { size: inlineCt.byteLength, inline: true } satisfies InlineChunkMeta }),
+              inlineAvailableB64,
+              env.total_chunks,
+              env.chunk_size,
+              env.total_ciphertext_bytes,
+              validated.expiresAtMs,
+              storageProfile
+            );
+            this.ctx.storage.sql.exec(
+              "INSERT INTO inline_chunks (transfer_id, ciphertext) VALUES (?, ?)",
+              env.transfer_id,
+              inlineCt
+            );
+            const notificationId = this.ctx.storage.sql.exec<{ notification_id: string }>(
+              `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
+               VALUES (?, ?, ?, ?)
+               RETURNING notification_id`,
+              crypto.randomUUID().replaceAll("-", ""),
+              env.transfer_id,
+              committedAtMs + NOTIFICATION_RETRY_MS,
+              NOTIFICATION_RETRY_MS
+            ).toArray()[0]?.notification_id;
+            markReservationCommittedSql();
+            const evt = this.recordEvent({
+              event: "transfer_announced",
+              transfer_id: env.transfer_id,
+              envelope: env,
+              available_bitmap: inlineAvailableB64,
               expires_at_ms: validated.expiresAtMs,
             });
-          } catch {
-            // Keep 'reserving' record so client retry reuses reservation_id idempotently, and schedule expiry cleanup.
+            return { evt, notificationId };
+          });
+
+          if (inlineResult) {
             await this.scheduleNextAlarm();
-            return jsonErr(503, "quota_unavailable");
+            this.broadcastEvent(
+              inlineResult.evt,
+              undefined,
+              inlineResult.notificationId ? { notification_id: inlineResult.notificationId, envelope: env } : undefined,
+              base64UrlEncode(inlineCt)
+            );
+            return Response.json({
+              transfer_id: env.transfer_id,
+              expires_at_ms: validated.expiresAtMs,
+              max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
+              upload_mode: "inline",
+            });
           }
-
-          if (!reserveRes.reserved) {
-            // Only clear intent on definite uncharged rejections (429/413/403); keep 409/401/503/unknown.
-            if (reserveRes.status === 429 || reserveRes.status === 413 || reserveRes.status === 403) {
-              this.ctx.storage.sql.exec(
-                "DELETE FROM transfer_reservations WHERE transfer_id = ? AND status = 'reserving'",
-                env.transfer_id
-              );
-            }
-            await this.scheduleNextAlarm();
-            if (reserveRes.status === 429 || reserveRes.status === 503) {
-              const headers = new Headers();
-              if (reserveRes.retry_after_sec) headers.set("Retry-After", String(reserveRes.retry_after_sec));
-              return Response.json(
-                {
-                  error:
-                    reserveRes.error ??
-                    (reserveRes.status === 503 ? "quota_handoff_in_progress" : "monthly_quota_exceeded"),
-                },
-                { status: reserveRes.status, headers }
-              );
-            }
-            return jsonErr(reserveRes.status || 403, reserveRes.error ?? "forbidden");
-          }
-          appliedMonthStart = reserveRes.month_start_ms ?? 0;
-        } else if (cloudKeyHash) {
-          const cloudRes = await reserveCloudTransfer(
-            this.env,
-            cloudKeyHash,
-            env.total_ciphertext_bytes,
-            reservationId
-          );
-          if (!cloudRes.ok) {
-            if (cloudRes.clearIntent) {
-              this.ctx.storage.sql.exec(
-                "DELETE FROM transfer_reservations WHERE transfer_id = ? AND status = 'reserving'",
-                env.transfer_id
-              );
-            }
-            await this.scheduleNextAlarm();
-            return cloudRes.response;
-          }
-          appliedMonthStart = cloudRes.monthStartMs ?? 0;
         }
-      }
 
-      const commitExpiredReservation = async () => {
-        if (isManagedTransfer && appliedMonthStart !== null) {
-          this.ctx.storage.sql.exec(
-            `UPDATE transfer_reservations
-             SET status = 'committed', month_start_ms = ?
-             WHERE transfer_id = ? AND status = 'reserving'`,
-            appliedMonthStart,
-            env.transfer_id
-          );
-          await this.scheduleNextAlarm();
+        const presignAtMs = Date.now();
+        const inlineCount = Math.min(env.total_chunks, MAX_INLINE_UPLOAD_URLS);
+        const presignTtl = this.presignTtlFor(presignAtMs, validated.expiresAtMs, s3.presignTtlSec);
+        const uploadUrls = await Promise.all(
+          Array.from({ length: inlineCount }, async (_, i) => {
+            const signed = await s3.presignPut(s3.objectKey(mailboxId, env.transfer_id, i), presignTtl, presignAtMs);
+            return { index: i, ...signed };
+          })
+        );
+
+        if (Date.now() >= validated.expiresAtMs) {
+          await commitExpiredReservation();
+          return jsonErr(400, "expired");
         }
-      };
 
-      const markReservationCommittedSql = () => {
-        if (!isManagedTransfer) {
-          // Preserve legacy unmetered recreation, but fence a switch to quota-backed creation.
-          this.ctx.storage.sql.exec(
-            `INSERT OR REPLACE INTO transfer_reservations (
-              transfer_id, reservation_id, subject, month_start_ms, bytes, status, created_at_ms, expires_at_ms, payload_hash
-            ) VALUES (?, '', '', 0, ?, 'unmetered', ?, ?, ?)`,
-            env.transfer_id, env.total_ciphertext_bytes, signingAtMs, validated.expiresAtMs, payloadHash
-          );
-        }
-        if (isManagedTransfer && appliedMonthStart !== null) {
-          this.ctx.storage.sql.exec(
-            `UPDATE transfer_reservations
-             SET status = 'committed',
-                 subject = CASE WHEN ? IS NOT NULL THEN ? ELSE subject END,
-                 key_hash = CASE WHEN key_hash = '' AND ? IS NOT NULL THEN ? ELSE key_hash END,
-                 month_start_ms = ?,
-                 expires_at_ms = ?
-             WHERE transfer_id = ?`,
-            cloudSubject,
-            cloudSubject,
-            cloudKeyHash,
-            cloudKeyHash,
-            appliedMonthStart,
-            validated.expiresAtMs,
-            env.transfer_id
-          );
-        }
-      };
-
-      if (Date.now() >= validated.expiresAtMs) {
-        await commitExpiredReservation();
-        return jsonErr(400, "expired");
-      }
-
-      // Decide inline vs presigned only AFTER quota wait finishes, and re-verify at commit instant.
-      if (inlineCt !== null && inlineCt.byteLength <= MAX_INLINE_CIPHERTEXT_BYTES && this.canDeliverInlineNow()) {
-        const inlineBm = newBitmap(1);
-        setBit(inlineBm, 0);
-        const inlineAvailableB64 = encodeBitmap(inlineBm);
-        const inlineResult = this.ctx.storage.transactionSync(() => {
-          if (!this.canDeliverInlineNow()) return null;
-          const usedInline = this.ctx.storage.sql
-            .exec<{ u: number }>("SELECT COALESCE(SUM(LENGTH(ciphertext)), 0) AS u FROM inline_chunks")
-            .one().u;
-          if (usedInline + inlineCt.byteLength > MAX_MAILBOX_INLINE_BYTES) return null;
-
-          const committedAtMs = Date.now();
+        const availableB64 = encodeBitmap(newBitmap(env.total_chunks));
+        this.ctx.storage.transactionSync(() => {
           this.ctx.storage.sql.exec(
             `INSERT INTO transfers_v2 (
               transfer_id, sender_hash, envelope_json, chunk_sizes_json,
@@ -1456,111 +1712,213 @@ export class MailboxDurableObject extends DurableObject<Env> {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             env.transfer_id,
             sender.token_hash,
-            JSON.stringify(env),
-            JSON.stringify({ "0": { size: inlineCt.byteLength, inline: true } satisfies InlineChunkMeta }),
-            inlineAvailableB64,
+            envJson,
+            "{}",
+            availableB64,
             env.total_chunks,
             env.chunk_size,
             env.total_ciphertext_bytes,
             validated.expiresAtMs,
             storageProfile
           );
-          this.ctx.storage.sql.exec(
-            "INSERT INTO inline_chunks (transfer_id, ciphertext) VALUES (?, ?)",
-            env.transfer_id,
-            inlineCt
-          );
-          const notificationId = this.ctx.storage.sql.exec<{ notification_id: string }>(
-            `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
-             VALUES (?, ?, ?, ?)
-             RETURNING notification_id`,
-            crypto.randomUUID().replaceAll("-", ""),
-            env.transfer_id,
-            committedAtMs + NOTIFICATION_RETRY_MS,
-            NOTIFICATION_RETRY_MS
-          ).toArray()[0]?.notification_id;
           markReservationCommittedSql();
-          const evt = this.recordEvent({
-            event: "transfer_announced",
-            transfer_id: env.transfer_id,
-            envelope: env,
-            available_bitmap: inlineAvailableB64,
-            expires_at_ms: validated.expiresAtMs,
-          });
-          return { evt, notificationId };
         });
+        await this.scheduleNextAlarm();
 
-        if (inlineResult) {
-          await this.scheduleNextAlarm();
-          this.broadcastEvent(
-            inlineResult.evt,
-            undefined,
-            inlineResult.notificationId ? { notification_id: inlineResult.notificationId, envelope: env } : undefined,
-            base64UrlEncode(inlineCt)
-          );
-          return Response.json({
-            transfer_id: env.transfer_id,
-            expires_at_ms: validated.expiresAtMs,
-            max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
-            upload_mode: "inline",
-          });
-        }
-      }
+        this.broadcastEvent(this.recordEvent({
+          event: "transfer_announced",
+          transfer_id: env.transfer_id,
+          envelope: env,
+          available_bitmap: availableB64,
+          expires_at_ms: validated.expiresAtMs,
+        }));
 
-      const presignAtMs = Date.now();
-      const inlineCount = Math.min(env.total_chunks, MAX_INLINE_UPLOAD_URLS);
-      const presignTtl = this.presignTtlFor(presignAtMs, validated.expiresAtMs, s3.presignTtlSec);
-      const uploadUrls = await Promise.all(
-        Array.from({ length: inlineCount }, async (_, i) => {
-          const signed = await s3.presignPut(s3.objectKey(mailboxId, env.transfer_id, i), presignTtl, presignAtMs);
-          return { index: i, ...signed };
-        })
-      );
-
-      if (Date.now() >= validated.expiresAtMs) {
-        await commitExpiredReservation();
-        return jsonErr(400, "expired");
-      }
-
-      const availableB64 = encodeBitmap(newBitmap(env.total_chunks));
-      this.ctx.storage.transactionSync(() => {
-        this.ctx.storage.sql.exec(
-          `INSERT INTO transfers_v2 (
-            transfer_id, sender_hash, envelope_json, chunk_sizes_json,
-            available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          env.transfer_id,
-          sender.token_hash,
-          JSON.stringify(env),
-          "{}",
-          availableB64,
-          env.total_chunks,
-          env.chunk_size,
-          env.total_ciphertext_bytes,
-          validated.expiresAtMs,
-          storageProfile
-        );
-        markReservationCommittedSql();
+        return Response.json({
+          transfer_id: env.transfer_id,
+          expires_at_ms: validated.expiresAtMs,
+          max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
+          upload_mode: "presigned",
+          upload_urls: uploadUrls,
+          ...(new URL(request.url).origin === OFFICIAL_RELAY_ORIGIN && { relay_upload_fallback: true }),
+        });
       });
-      await this.scheduleNextAlarm();
 
-      this.broadcastEvent(this.recordEvent({
-        event: "transfer_announced",
-        transfer_id: env.transfer_id,
-        envelope: env,
-        available_bitmap: availableB64,
-        expires_at_ms: validated.expiresAtMs,
-      }));
+      if (barrierResult instanceof Response) {
+        return barrierResult;
+      }
+
+      return await this.completeDirectUpload(
+        request,
+        mailboxId,
+        env,
+        directCt!,
+        directDigest!,
+        barrierResult.s3,
+        barrierResult.tr,
+        barrierResult.directKey,
+        barrierResult.operations
+      );
+    } finally {
+      if (reservedDirectBudget > 0) {
+        this.fallbackUploadBytes -= reservedDirectBudget;
+      }
+    }
+  }
+
+  private async completeDirectUpload(
+    request: Request,
+    mailboxId: string,
+    env: Envelope,
+    ciphertext: Uint8Array,
+    digest: Uint8Array,
+    s3: S3Client,
+    tr: TransferRow,
+    directKey: string,
+    operations: Map<number, Promise<void> | null>
+  ): Promise<Response> {
+    const transferId = tr.transfer_id;
+    const isActive = () =>
+      tr.expires_at_ms > Date.now() &&
+      this.chunkOperations.get(transferId) === operations &&
+      Boolean(this.getCurrentTransfer(tr));
+
+    const uploading = (async (): Promise<Response> => {
+      if (!isActive()) {
+        this.clearFallbackCleanup(directKey);
+        return jsonErr(410, "gone");
+      }
+
+      let etag: string;
+      try {
+        etag = await timeRelayStep("storage_direct_put", () => s3.putObject(directKey, ciphertext, digest));
+      } catch (error) {
+        const isPermanentStorageError =
+          error instanceof S3Error && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
+        if (error instanceof S3Error && error.status < 500 && error.status !== 408) {
+          this.clearFallbackCleanup(directKey);
+        }
+        if (!isActive()) {
+          return jsonErr(410, "gone");
+        }
+        if (isPermanentStorageError) {
+          // Do not return a presigned 200 after a permanent storage failure (e.g. 403 write permission error).
+          // Leave direct_pending = 1 so a matching retry can resume the upload or request a presigned grant
+          // without double-charging quota, or the sender can DELETE the transfer.
+          return jsonErr(502, "storage_error");
+        }
+        // Downgrade gracefully to presigned in the same RTT so quota is never wasted on transient storage errors.
+        const presignAtMs = Date.now();
+        const presignTtl = this.presignTtlFor(presignAtMs, tr.expires_at_ms, s3.presignTtlSec);
+        const signed = await s3.presignPut(s3.objectKey(mailboxId, transferId, 0), presignTtl, presignAtMs);
+        if (!isActive()) {
+          return jsonErr(410, "gone");
+        }
+        const announcedEvt = this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec("UPDATE transfers_v2 SET direct_pending = 0 WHERE transfer_id = ?", transferId);
+          return this.recordEvent({
+            event: "transfer_announced",
+            transfer_id: transferId,
+            envelope: env,
+            available_bitmap: tr.available_b64,
+            expires_at_ms: tr.expires_at_ms,
+          });
+        });
+        this.broadcastEvent(announcedEvt);
+        return Response.json({
+          transfer_id: transferId,
+          expires_at_ms: tr.expires_at_ms,
+          max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
+          upload_mode: "presigned",
+          upload_urls: [{ index: 0, ...signed }],
+          ...(new URL(request.url).origin === OFFICIAL_RELAY_ORIGIN && { relay_upload_fallback: true }),
+        });
+      }
+
+      if (!isActive()) {
+        await s3.deleteObject(directKey).then(() => this.clearFallbackCleanup(directKey), () => undefined);
+        return jsonErr(410, "gone");
+      }
+
+      const snapshot: CommittedChunk = {
+        size: ciphertext.byteLength,
+        key: directKey,
+        etag: etag || bytesToHex(digest),
+      };
+      const signAtMs = Date.now();
+      const canSendGrant = this.activeWebSockets().length > 0 && tr.expires_at_ms - signAtMs >= 1000;
+      const downloadGrant = canSendGrant
+        ? await this.presignDownload(s3, snapshot, tr.expires_at_ms, signAtMs).catch(() => undefined)
+        : undefined;
+
+      const committedAtMs = Date.now();
+      if (!isActive() || tr.expires_at_ms <= committedAtMs) {
+        await s3.deleteObject(directKey).then(() => this.clearFallbackCleanup(directKey), () => undefined);
+        return jsonErr(410, "gone");
+      }
+
+      const bm = newBitmap(1);
+      setBit(bm, 0);
+      const updatedB64 = encodeBitmap(bm);
+      const { announcedEvt, readyEvt, notificationId } = this.ctx.storage.transactionSync(() => {
+        this.saveChunkState(transferId, updatedB64, { "0": snapshot });
+        this.ctx.storage.sql.exec("UPDATE transfers_v2 SET direct_pending = 0 WHERE transfer_id = ?", transferId);
+        this.clearFallbackCleanup(directKey);
+        const notificationId = this.ctx.storage.sql.exec<{ notification_id: string }>(
+          `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
+           VALUES (?, ?, ?, ?)
+           RETURNING notification_id`,
+          crypto.randomUUID().replaceAll("-", ""),
+          transferId,
+          committedAtMs + NOTIFICATION_RETRY_MS,
+          NOTIFICATION_RETRY_MS
+        ).toArray()[0]?.notification_id;
+        const announcedEvt = this.recordEvent({
+          event: "transfer_announced",
+          transfer_id: transferId,
+          envelope: env,
+          available_bitmap: updatedB64,
+          expires_at_ms: tr.expires_at_ms,
+        });
+        const readyEvt = this.recordEvent({
+          event: "chunk_ready",
+          transfer_id: transferId,
+          chunk_index: 0,
+          available_bitmap: updatedB64,
+          expires_at_ms: tr.expires_at_ms,
+        });
+        return { announcedEvt, readyEvt, notificationId };
+      });
+
+      this.broadcastEvent(announcedEvt);
+      this.broadcastEvent(
+        readyEvt,
+        downloadGrant,
+        notificationId ? { notification_id: notificationId, envelope: env } : undefined
+      );
+      const notifCount = this.notificationWebSockets().length;
+      if (notificationId) {
+        console.info({ relay_step: "notification_publish", subscriber_count: notifCount });
+      }
+      if (notifCount > 0) await this.scheduleNextAlarm();
 
       return Response.json({
-        transfer_id: env.transfer_id,
-        expires_at_ms: validated.expiresAtMs,
+        transfer_id: transferId,
+        expires_at_ms: tr.expires_at_ms,
         max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
-        upload_mode: "presigned",
-        upload_urls: uploadUrls,
-        ...(new URL(request.url).origin === OFFICIAL_RELAY_ORIGIN && { relay_upload_fallback: true }),
+        upload_mode: "direct",
       });
-    });
+    })();
+
+    operations.set(0, uploading.then(() => undefined, () => undefined));
+    try {
+      return await uploading;
+    } finally {
+      this.fallbackWrites.delete(directKey);
+      operations.delete(0);
+      if (operations.size === 0 && this.chunkOperations.get(transferId) === operations) {
+        this.chunkOperations.delete(transferId);
+      }
+    }
   }
 
   private async createReservedTransfer(
@@ -1762,7 +2120,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         }
 
         this.fallbackWrites.add(key);
-        const writing = s3.putObject(key, body, digest).then(async () => {
+        const writing = s3.putObject(key, body, digest).then(async (etag) => {
           if (!isActive()) {
             // The transfer row is gone or about to expire. Keep the record if DELETE fails.
             await s3.deleteObject(key).then(() => this.clearFallbackCleanup(key), () => undefined);
@@ -1771,7 +2129,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
           const current = this.getTransfer(transferId)!;
           const currentSizes = readChunkSizes(current);
-          currentSizes[index] = { size: body.byteLength, key, fallback: true };
+          currentSizes[index] = { size: body.byteLength, key, fallback: true, staged_etag: etag || bytesToHex(digest) };
           this.ctx.storage.transactionSync(() => {
             this.saveChunkState(transferId, current.available_b64, currentSizes);
             this.clearFallbackCleanup(key);
@@ -1855,13 +2213,18 @@ export class MailboxDurableObject extends DurableObject<Env> {
       const fallback = entry && typeof entry !== "number" && "fallback" in entry && entry.fallback ? entry : undefined;
       const uploadKey = reserved?.upload_key ?? s3.objectKey(mailboxId, transferId, index);
       const key = fallback?.key ?? uploadKey;
-      let meta;
-      try {
-        meta = await timeRelayStep("storage_upload_head", () => s3.headObject(key, nowMs));
-      } catch {
-        return jsonErr(502, "storage_error");
+      let meta: ObjectMeta | null;
+      if (fallback && "staged_etag" in fallback && fallback.staged_etag) {
+        // Fallback upload already verified byte length and SHA-256 and wrote to a private key.
+        meta = { size: fallback.size, etag: fallback.staged_etag };
+      } else {
+        try {
+          meta = await timeRelayStep("storage_upload_head", () => s3.headObject(key, nowMs));
+        } catch {
+          return jsonErr(502, "storage_error");
+        }
+        if (!meta) return jsonErr(404, "chunk_not_uploaded");
       }
-      if (!meta) return jsonErr(404, "chunk_not_uploaded");
 
       const beforeCopy = this.getCurrentTransfer(tr);
       if (!beforeCopy || beforeCopy.expires_at_ms <= Date.now() ||
@@ -1981,7 +2344,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         if (notifCount > 0) await this.scheduleNextAlarm();
 
         if (previous && typeof previous !== "number" && "key" in previous && previous.key !== snapshot.key) {
-          await s3.deleteObject(previous.key).catch(() => undefined);
+          this.ctx.waitUntil(s3.deleteObject(previous.key).catch(() => undefined));
         }
         return new Response(null, { status: 204 });
       }, () => jsonErr(502, "storage_error")).finally(() => {
@@ -2273,6 +2636,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
     const headers: Record<string, string> = {
       [INLINE_CAP_HEADER]: String(MAX_INLINE_CIPHERTEXT_BYTES),
+      [DIRECT_CAP_HEADER]: String(MAX_DIRECT_CIPHERTEXT_BYTES),
     };
     if (subscriptionId) {
       headers[INLINE_SUB_HEADER] = subscriptionId;

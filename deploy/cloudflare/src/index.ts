@@ -10,7 +10,7 @@ import {
   verifyLocalAccessKey,
   verifyProjectionAuth,
 } from "./auth";
-import { validMailboxId } from "./crypto";
+import { GCM_TAG_SIZE, SINGLE_CHUNK_THRESHOLD, validMailboxId } from "./crypto";
 import {
   type AccountProjectionEvent,
   type AuthorityStateSnapshot,
@@ -35,6 +35,7 @@ const MAX_PROJECTION_BODY_BYTES = 1024 * 1024;
 const AUTHORITY_CACHE_TTL_MS = 5_000;
 const DRAIN_CONCURRENCY = 20;
 const FIXED_INLINE_MAX_BYTES = 64 * 1024;
+const FIXED_DIRECT_MAX_BYTES = SINGLE_CHUNK_THRESHOLD + GCM_TAG_SIZE;
 
 let authorityCache: { state: AuthorityStateSnapshot; expiresAtMs: number } | null = null;
 
@@ -394,10 +395,17 @@ export default {
         if (request.method !== "GET" && request.method !== "HEAD") {
           return Response.json({ error: "method_not_allowed" }, { status: 405 });
         }
+        const healthHeaders = {
+          "X-Unic-Relay-Inline-Max-Bytes": String(FIXED_INLINE_MAX_BYTES),
+          "X-Unic-Relay-Direct-Max-Bytes": String(FIXED_DIRECT_MAX_BYTES),
+        };
         if (request.method === "HEAD") {
           return new Response(null, {
             status: 200,
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              ...healthHeaders,
+            },
           });
         }
         return Response.json(
@@ -408,11 +416,7 @@ export default {
             storage: "s3-direct",
             storage_profiles: configuredStorageProfiles(env),
           },
-          {
-            headers: {
-              "X-Unic-Relay-Inline-Max-Bytes": String(FIXED_INLINE_MAX_BYTES),
-            },
-          }
+          { headers: healthHeaders }
         );
       }
 
