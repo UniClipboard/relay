@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+services:
+  admission:
+    build:
+      context: .
+      dockerfile: Dockerfile.derp
+      target: admission
+    restart: unless-stopped
+    environment:
+      RELAY_ACCESS_KEY: ${RELAY_ACCESS_KEY:?RELAY_ACCESS_KEY is required for DERP enrollment}
+      RELAY_ALLOWED_PUBKEYS: ${RELAY_ALLOWED_PUBKEYS:-}
+      P2P_ADDR: ":8081"
+      P2P_CALLBACK_ADDR: ":8082"
+      P2P_ORIGIN: "https://${P2P_HTTP_HOSTNAME:?P2P_HTTP_HOSTNAME is required}:8443"
+      P2P_DERP_HOSTNAME: ${P2P_DERP_HOSTNAME:?P2P_DERP_HOSTNAME is required}
+      P2P_DERP_REGION_ID: ${P2P_DERP_REGION_ID:-901}
+      P2P_STATE_DIR: /var/lib/admission
+    volumes:
+      - admission_state:/var/lib/admission
+    networks:
+      - default
+      - derp
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "/p2p-relay", "healthcheck"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+
+  derper:
+    build:
+      context: .
+      dockerfile: Dockerfile.derp
+      target: derper
+    restart: unless-stopped
+    command:
+      - "-a=:443"
+      - "-http-port=-1"
+      - "-hostname=${P2P_DERP_HOSTNAME:?P2P_DERP_HOSTNAME is required}"
+      - "-certdir=/var/lib/derper/certs"
+      - "-c=/var/lib/derper/derper.key"
+      - "-verify-client-url=http://admission:8082/admit"
+      - "-verify-client-url-fail-open=false"
+    environment:
+      P2P_DERP_HOSTNAME: ${P2P_DERP_HOSTNAME:?P2P_DERP_HOSTNAME is required}
+    ports:
+      - "443:443/tcp"
+      - "3478:3478/udp"
+    volumes:
+      - derper_state:/var/lib/derper
+    networks:
+      - derp
+    read_only: true
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 443
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging:
+      # Stock derper logs client keys and addresses on some admission failures.
+      driver: none
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent --max-time 3 --resolve \"$$P2P_DERP_HOSTNAME:443:127.0.0.1\" \"https://$$P2P_DERP_HOSTNAME/derp/probe\""]
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 90s
+
+  ingress:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    environment:
+      P2P_HTTP_HOSTNAME: ${P2P_HTTP_HOSTNAME:?P2P_HTTP_HOSTNAME is required}
+    ports:
+      - "80:80/tcp"
+      - "8443:8443/tcp"
+    volumes:
+      - ./deploy/self-hosted/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+networks:
+  derp:
+
+volumes:
+  admission_state:
+  derper_state:
+  caddy_data:
+  caddy_config:

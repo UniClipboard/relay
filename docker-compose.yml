@@ -8,7 +8,6 @@
 #            object storage (Tencent COS, Cloudflare R2, AWS S3, Aliyun OSS, MinIO).
 #   - minio: Optional local S3-compatible storage (--profile minio) for self-hosted
 #            single-box deployments without external cloud object storage.
-#   - p2p:   Reserved slot for future Tailcat DERP relay sharing RELAY_* credentials.
 
 services:
   hyper:
@@ -21,7 +20,7 @@ services:
     ports:
       - "${HYPER_PUBLISH_ADDR:-127.0.0.1}:${HYPER_PORT:-8080}:8080"
     environment:
-      # Shared relay admission credentials (reused by hyper and future p2p services)
+      # Shared relay admission credentials
       RELAY_ACCESS_KEY: ${RELAY_ACCESS_KEY:-}
       RELAY_ALLOWED_PUBKEYS: ${RELAY_ALLOWED_PUBKEYS:-}
 
@@ -61,7 +60,8 @@ services:
   #   docker compose --profile minio up -d
   minio:
     profiles: ["minio"]
-    image: minio/minio:latest
+    image: ${MINIO_IMAGE:-uniclipboard-minio:local}
+    pull_policy: never
     container_name: uniclipboard-relay-minio
     restart: unless-stopped
     command: server /data --console-address ":9001"
@@ -72,20 +72,6 @@ services:
       MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:-change-me-strong-password}
     volumes:
       - minio_data:/data
-
-  # ---------------------------------------------------------------------------
-  # Reserved: P2P Relay (Tailcat DERP) — Out of scope for v2 initial release
-  # ---------------------------------------------------------------------------
-  # p2p:
-  #   profiles: ["p2p"]
-  #   image: ghcr.io/uniclipboard/p2p-relay:latest
-  #   restart: unless-stopped
-  #   ports:
-  #     - "${P2P_DERP_PORT:-443}:443/tcp"
-  #     - "${P2P_STUN_PORT:-3478}:3478/udp"
-  #   environment:
-  #     RELAY_ACCESS_KEY: ${RELAY_ACCESS_KEY:-}
-  #     RELAY_ALLOWED_PUBKEYS: ${RELAY_ALLOWED_PUBKEYS:-}
 
 volumes:
   minio_data:
