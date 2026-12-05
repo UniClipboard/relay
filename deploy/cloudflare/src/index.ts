@@ -10,7 +10,18 @@ import {
   verifyLocalAccessKey,
   verifyProjectionAuth,
 } from "./auth";
-import { GCM_TAG_SIZE, SINGLE_CHUNK_THRESHOLD, validMailboxId } from "./crypto";
+import {
+  base64UrlDecode,
+  bytesToHex,
+  type Envelope,
+  GCM_TAG_SIZE,
+  MAX_ENVELOPE_JSON_BYTES,
+  SINGLE_CHUNK_THRESHOLD,
+  timingSafeEqualBytes,
+  validMailboxId,
+  validTransferId,
+  VERSION,
+} from "./crypto";
 import {
   type AccountProjectionEvent,
   type AuthorityStateSnapshot,
@@ -20,7 +31,15 @@ import {
   type ProjectionApplyResult,
   type ReservationProjectionEvent,
 } from "./quota-do";
-import { configuredStorageProfiles, hasS3Profile, resolveStorageProfile, type StorageProfile } from "./s3";
+import {
+  configuredStorageProfiles,
+  hasS3Profile,
+  loadS3ConfigForProfile,
+  resolveStorageProfile,
+  S3Client,
+  S3Error,
+  type StorageProfile,
+} from "./s3";
 
 export { MailboxDurableObject } from "./mailbox-do";
 export {
@@ -36,6 +55,340 @@ const AUTHORITY_CACHE_TTL_MS = 5_000;
 const DRAIN_CONCURRENCY = 20;
 const FIXED_INLINE_MAX_BYTES = 64 * 1024;
 const FIXED_DIRECT_MAX_BYTES = SINGLE_CHUNK_THRESHOLD + GCM_TAG_SIZE;
+const DIRECT_CONTENT_TYPE = "application/vnd.unic.relay-direct-v1";
+const DEFAULT_MAX_TRANSFER_BYTES = 25 * 1024 * 1024;
+const DIRECT_TIMING_LOG_MS = 250;
+
+function capabilityHeaders(): Record<string, string> {
+  return {
+    "X-Unic-Relay-Inline-Max-Bytes": String(FIXED_INLINE_MAX_BYTES),
+    "X-Unic-Relay-Direct-Max-Bytes": String(FIXED_DIRECT_MAX_BYTES),
+  };
+}
+
+function directErr(status: number, code: string): Response {
+  return Response.json({ error: code }, { status, headers: capabilityHeaders() });
+}
+
+function hasValidBearerSyntax(request: Request): boolean {
+  const auth = (request.headers.get("Authorization") ?? "").trim();
+  if (!auth.startsWith("Bearer ")) return false;
+  const tok = auth.slice("Bearer ".length).trim();
+  return tok.length >= 16 && tok.length <= 256;
+}
+
+function configuredMaxTransferBytes(env: RelayEnv): number {
+  const raw = env.HYPER_MAX_TRANSFER_BYTES;
+  if (!raw) return DEFAULT_MAX_TRANSFER_BYTES;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_TRANSFER_BYTES;
+}
+
+function appendBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.byteLength === 0) return b;
+  if (b.byteLength === 0) return a;
+  const out = new Uint8Array(a.byteLength + b.byteLength);
+  out.set(a, 0);
+  out.set(b, a.byteLength);
+  return out;
+}
+
+async function readDirectFrameHeader(
+  reader: ReadableStreamDefaultReader<Uint8Array>
+): Promise<{ envelope: Envelope; leftover: Uint8Array } | Response> {
+  let buf: Uint8Array = new Uint8Array(0);
+  let envLen: number | null = null;
+  while (true) {
+    if (envLen === null && buf.byteLength >= 4) {
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      envLen = view.getUint32(0, false);
+      if (envLen === 0 || envLen > MAX_ENVELOPE_JSON_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return directErr(400, "invalid_direct_frame");
+      }
+    }
+    if (envLen !== null && buf.byteLength >= 4 + envLen) {
+      const envSlice = buf.subarray(4, 4 + envLen);
+      const leftover = buf.subarray(4 + envLen);
+      try {
+        const envelope = JSON.parse(new TextDecoder().decode(envSlice)) as Envelope;
+        return { envelope, leftover };
+      } catch {
+        await reader.cancel().catch(() => undefined);
+        return directErr(400, "invalid_direct_frame");
+      }
+    }
+    const { done, value } = await reader.read();
+    if (done) {
+      return directErr(400, "invalid_direct_frame");
+    }
+    if (!value || value.byteLength === 0) continue;
+    buf = appendBytes(buf, value);
+    // Guard against unbounded buffering if a single chunk is huge before envLen is parsed.
+    const maxNeeded = envLen !== null ? 4 + envLen + FIXED_DIRECT_MAX_BYTES : 4 + MAX_ENVELOPE_JSON_BYTES + FIXED_DIRECT_MAX_BYTES;
+    if (buf.byteLength > maxNeeded) {
+      await reader.cancel().catch(() => undefined);
+      return directErr(413, "payload_too_large");
+    }
+  }
+}
+
+async function handleEdgeDirectUpload(
+  request: Request,
+  env: RelayEnv,
+  ctx: ExecutionContext | undefined,
+  mailboxId: string,
+  storageProfile: StorageProfile,
+  forwardedHeaders: Headers,
+  authMaxTransferBytes: number | undefined,
+  stub: DurableObjectStub<import("./mailbox-do").MailboxDurableObject>
+): Promise<Response> {
+  if (!hasValidBearerSyntax(request)) {
+    return directErr(401, "unauthorized");
+  }
+  const s3Cfg = loadS3ConfigForProfile(env, storageProfile);
+  if (!s3Cfg) {
+    return directErr(503, "s3_not_configured");
+  }
+  if (!request.body) {
+    return directErr(400, "invalid_direct_frame");
+  }
+
+  const r2 = storageProfile === "global" && hasS3Profile(env, "global") ? env.R2_BUCKET : undefined;
+  const s3 = new S3Client(s3Cfg, r2);
+  const startMs = performance.now();
+
+  const reader = request.body.getReader();
+  const headerRes = await readDirectFrameHeader(reader);
+  if (headerRes instanceof Response) {
+    reader.releaseLock();
+    return headerRes;
+  }
+  const headerDoneMs = performance.now();
+  const { envelope, leftover } = headerRes;
+
+  const cancelReader = async () => {
+    try {
+      await reader.cancel();
+    } catch {
+      // Already closed.
+    } finally {
+      reader.releaseLock();
+    }
+  };
+
+  if (!envelope || envelope.v !== VERSION || !validTransferId(envelope.transfer_id)) {
+    await cancelReader();
+    return directErr(400, "invalid_envelope");
+  }
+  if (
+    !Number.isInteger(envelope.total_chunks) ||
+    envelope.total_chunks !== 1 ||
+    !Array.isArray(envelope.chunk_hashes) ||
+    envelope.chunk_hashes.length !== 1
+  ) {
+    await cancelReader();
+    return directErr(400, "invalid_chunk_count");
+  }
+  let maxTransferBytes = configuredMaxTransferBytes(env);
+  if (authMaxTransferBytes && authMaxTransferBytes > 0 && authMaxTransferBytes < maxTransferBytes) {
+    maxTransferBytes = authMaxTransferBytes;
+  }
+  if (
+    !Number.isInteger(envelope.total_ciphertext_bytes) ||
+    envelope.total_ciphertext_bytes <= 0 ||
+    envelope.total_ciphertext_bytes > Math.min(maxTransferBytes, FIXED_DIRECT_MAX_BYTES)
+  ) {
+    await cancelReader();
+    return directErr(413, "payload_too_large");
+  }
+  if (
+    !Number.isInteger(envelope.chunk_size) ||
+    envelope.chunk_size <= 0 ||
+    envelope.chunk_size > SINGLE_CHUNK_THRESHOLD
+  ) {
+    await cancelReader();
+    return directErr(400, "invalid_chunk_size");
+  }
+  if (
+    envelope.total_ciphertext_bytes < GCM_TAG_SIZE ||
+    envelope.total_ciphertext_bytes > envelope.chunk_size + GCM_TAG_SIZE
+  ) {
+    await cancelReader();
+    return directErr(400, "size_mismatch");
+  }
+  const expectedHash = typeof envelope.chunk_hashes[0] === "string" ? base64UrlDecode(envelope.chunk_hashes[0]) : null;
+  if (!expectedHash || expectedHash.length !== 32) {
+    await cancelReader();
+    return directErr(400, "invalid_chunk_hash");
+  }
+  if (envelope.expires_ms > 0 && Date.now() >= envelope.expires_ms) {
+    await cancelReader();
+    return directErr(400, "expired");
+  }
+
+  const expectedLength = envelope.total_ciphertext_bytes;
+  const expectedHashHex = bytesToHex(expectedHash);
+  const directKey = `${s3.objectKey(mailboxId, envelope.transfer_id, 0)}/direct/${crypto.randomUUID()}`;
+  const fixed = new FixedLengthStream(expectedLength);
+  const writer = fixed.writable.getWriter();
+
+  // Stream ciphertext directly from the Edge POP into R2/S3 while the client is still uploading.
+  let storageStreamClosed = false;
+  let putRejected = false;
+  const putPromise = s3.putObjectStream(directKey, fixed.readable, expectedLength, expectedHashHex);
+  const putSettled = putPromise.then(
+    () => undefined,
+    (err) => {
+      putRejected = true;
+      if (!storageStreamClosed) {
+        storageStreamClosed = true;
+        void writer.abort(err).catch(() => undefined);
+      }
+    }
+  );
+
+  const digestStream = new crypto.DigestStream("SHA-256");
+  const digestWriter = digestStream.getWriter();
+  void digestStream.digest.catch(() => undefined);
+  let bytesRead = 0;
+
+  const scheduleCleanup = async () => {
+    const cleanup = s3.deleteObject(directKey).catch(() => undefined);
+    if (ctx) {
+      ctx.waitUntil(cleanup);
+    } else {
+      await cleanup;
+    }
+  };
+
+  const abortUploadStream = async () => {
+    if (!storageStreamClosed) {
+      storageStreamClosed = true;
+      await writer.abort(new Error("direct_upload_aborted")).catch(() => undefined);
+    }
+    await digestWriter.abort(new Error("direct_upload_aborted")).catch(() => undefined);
+  };
+
+  try {
+    const feedChunk = async (chunk: Uint8Array): Promise<Response | null> => {
+      if (chunk.byteLength === 0) return null;
+      bytesRead += chunk.byteLength;
+      if (bytesRead > expectedLength) {
+        await abortUploadStream();
+        return directErr(400, "size_mismatch");
+      }
+      const digestWrite = digestWriter.write(chunk);
+      if (!storageStreamClosed && !putRejected) {
+        try {
+          await Promise.race([writer.write(chunk), putSettled]);
+        } catch {
+          storageStreamClosed = true;
+        }
+      }
+      await digestWrite;
+      return null;
+    };
+
+    const leftoverErr = await feedChunk(leftover);
+    if (leftoverErr) {
+      await reader.cancel().catch(() => undefined);
+      return leftoverErr;
+    }
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const err = await feedChunk(value);
+      if (err) {
+        await reader.cancel().catch(() => undefined);
+        return err;
+      }
+    }
+
+    if (bytesRead !== expectedLength) {
+      await abortUploadStream();
+      return directErr(400, "size_mismatch");
+    }
+
+    await digestWriter.close();
+    const actualHash = new Uint8Array(await digestStream.digest);
+    if (!timingSafeEqualBytes(actualHash, expectedHash)) {
+      await abortUploadStream();
+      return directErr(400, "chunk_hash_mismatch");
+    }
+
+    if (!storageStreamClosed && !putRejected) {
+      await Promise.race([writer.close().catch(() => undefined), putSettled]);
+      storageStreamClosed = true;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  let etag: string;
+  try {
+    etag = await putPromise;
+  } catch (error) {
+    if (error instanceof S3Error && error.status < 500 && error.status !== 408 && error.status !== 429) {
+      // Permanent storage configuration/auth rejection: fail cleanly without presigned downgrade or quota charge.
+      return directErr(502, "storage_error");
+    }
+    await scheduleCleanup();
+    // Graceful same-RTT downgrade to presigned so quota is never wasted on transient storage failures.
+    const downgradeHeaders = new Headers(forwardedHeaders);
+    downgradeHeaders.set("Content-Type", "application/json");
+    downgradeHeaders.delete("Content-Length");
+    return stub.fetch(
+      new Request(request.url, {
+        method: "POST",
+        headers: downgradeHeaders,
+        body: JSON.stringify(envelope),
+      })
+    );
+  }
+  const putDoneMs = performance.now();
+
+  // Single metadata-only RPC to MAILBOX_DO (zero ciphertext bytes sent to DO).
+  const finalizeHeaders = new Headers(forwardedHeaders);
+  finalizeHeaders.set("Content-Type", "application/json");
+  finalizeHeaders.set("X-Internal-Direct-Uploaded", "1");
+  finalizeHeaders.delete("Content-Length");
+  const resp = await stub.fetch(
+    new Request(request.url, {
+      method: "POST",
+      headers: finalizeHeaders,
+      body: JSON.stringify({
+        envelope,
+        direct_key: directKey,
+        size: expectedLength,
+        etag: etag || expectedHashHex,
+      }),
+    })
+  );
+  const doneMs = performance.now();
+
+  if (resp.status !== 200) {
+    await scheduleCleanup();
+  }
+
+  const totalMs = Math.round(doneMs - startMs);
+  if (totalMs >= DIRECT_TIMING_LOG_MS) {
+    console.info({
+      relay_step: "direct_upload_timing",
+      storage_profile: storageProfile,
+      used_r2_binding: s3.hasR2Binding,
+      header_read_ms: Math.round(headerDoneMs - startMs),
+      stream_put_ms: Math.round(putDoneMs - headerDoneMs),
+      do_finalize_ms: Math.round(doneMs - putDoneMs),
+      total_ms: totalMs,
+      status: resp.status,
+    });
+  }
+
+  return resp;
+}
 
 let authorityCache: { state: AuthorityStateSnapshot; expiresAtMs: number } | null = null;
 
@@ -387,7 +740,7 @@ async function handleAuthorityActivate(request: Request, env: RelayEnv): Promise
 }
 
 export default {
-  async fetch(request: Request, env: RelayEnv): Promise<Response> {
+  async fetch(request: Request, env: RelayEnv, ctx?: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(request.url);
 
@@ -562,8 +915,20 @@ export default {
 
       const mailboxId = rawParts[0];
       const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(mailboxId));
-      const forwardedRequest = new Request(request, { headers: forwardedHeaders });
-      const resp = await stub.fetch(forwardedRequest);
+      const rawContentType = (request.headers.get("Content-Type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+      const resp =
+        isCreateTransfer && !isReservedCreate && rawContentType === DIRECT_CONTENT_TYPE
+          ? await handleEdgeDirectUpload(
+              request,
+              env,
+              ctx,
+              mailboxId,
+              storageProfile,
+              forwardedHeaders,
+              authResult.maxTransferBytes,
+              stub
+            )
+          : await stub.fetch(new Request(request, { headers: forwardedHeaders }));
       if (resp.status === 503 && authorityManaged) {
         clearAuthorityCache();
       }

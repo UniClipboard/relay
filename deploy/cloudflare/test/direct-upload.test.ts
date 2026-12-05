@@ -560,55 +560,110 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
     expect((await fx.ownerCall("POST", `${fx.mbPath}/transfers/${envFallback.transfer_id}/ack`)).status).toBe(204);
   });
 
-  it("cleans up direct object when transfer is cancelled while direct PUT is in flight", async () => {
+  it("cleans up edge-uploaded direct object when MAILBOX_DO rejects finalize (revoked sender or duplicate transfer)", async () => {
     const fx = await setupMailbox();
-    const payload = utf8Bytes("direct-cancel-in-flight-payload");
+    const payload = utf8Bytes("direct-finalize-rejected-cleanup-payload");
     const envelope = await makeDirectEnvelope(payload);
 
-    let started = false;
-    let released = false;
-    failNextS3Put = async () => {
-      started = true;
-      while (!released) await scheduler.wait(5);
-      return undefined;
-    };
-
-    const pendingCreate = fx.call(`${fx.mbPath}/transfers`, {
+    // 1. First upload succeeds.
+    const okRes = await fx.call(`${fx.mbPath}/transfers`, {
       method: "POST",
       headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": DIRECT_CONTENT_TYPE },
       body: encodeSingleFrame(envelope, payload),
     });
+    expect(okRes.status).toBe(200);
+    expect(globalObjects.size).toBe(1);
 
-    try {
-      await vi.waitFor(() => expect(started).toBe(true));
-      const cancelPromise = fx.call(`${fx.mbPath}/transfers/${envelope.transfer_id}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${fx.deliveryToken}` },
-      });
-      // Wait until DELETE removes the transfer row inside the DO before releasing the in-flight PUT.
-      await vi.waitFor(async () => {
-        const remaining = await runInDurableObject(fx.stub, (_inst, state) =>
-          state.storage.sql
-            .exec<{ c: number }>("SELECT COUNT(*) AS c FROM transfers_v2 WHERE transfer_id = ?", envelope.transfer_id)
-            .one().c
-        );
-        expect(remaining).toBe(0);
-      });
-      released = true;
+    // 2. Duplicate transfer_id fails at DO finalize (409) and Edge Worker deletes its newly uploaded object.
+    const dupRes = await fx.call(`${fx.mbPath}/transfers`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": DIRECT_CONTENT_TYPE },
+      body: encodeSingleFrame(envelope, payload),
+    });
+    expect(dupRes.status).toBe(409);
+    expect(globalObjects.size).toBe(1); // Only the original transfer's object remains.
 
-      const [createRes, cancelRes] = await Promise.all([pendingCreate, cancelPromise]);
-      expect(createRes.status).toBe(410);
-      expect(cancelRes.status).toBe(204);
-      expect(globalObjects.size).toBe(0);
+    // 3. Revoke sender and attempt another direct upload -> 403 and zero leaked objects.
+    const tokHash = await tokenHashHex(fx.deliveryToken);
+    expect((await fx.ownerCall("DELETE", `${fx.mbPath}/senders/${tokHash}`)).status).toBe(204);
+    const envRevoked = await makeDirectEnvelope(payload);
+    const revokedRes = await fx.call(`${fx.mbPath}/transfers`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": DIRECT_CONTENT_TYPE },
+      body: encodeSingleFrame(envRevoked, payload),
+    });
+    expect(revokedRes.status).toBe(403);
+    expect(globalObjects.size).toBe(1);
 
-      const cleanupRows = await runInDurableObject(fx.stub, (_inst, state) =>
-        state.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM fallback_cleanup").one().c
-      );
-      expect(cleanupRows).toBe(0);
-    } finally {
-      released = true;
-      await pendingCreate;
-    }
+    // ACK original transfer -> 0 objects left.
+    expect((await fx.ownerCall("POST", `${fx.mbPath}/transfers/${envelope.transfer_id}/ack`)).status).toBe(204);
+    expect(globalObjects.size).toBe(0);
+  });
+
+  it("streams direct ciphertext straight to R2_BUCKET at the Edge Worker without sending ciphertext bytes to MAILBOX_DO", async () => {
+    const r2Store = new Map<string, { body: Uint8Array; etag: string }>();
+    let r2PutCalls = 0;
+    const mockR2 = {
+      async put(key: string, value: ReadableStream<Uint8Array> | Uint8Array, opts?: { sha256?: string }) {
+        r2PutCalls++;
+        const buf =
+          value instanceof Uint8Array
+            ? value.slice()
+            : new Uint8Array(await new Response(value).arrayBuffer());
+        const digestHex = bytesToHex(await sha256(buf));
+        expect(opts?.sha256).toBe(digestHex);
+        r2Store.set(key, { body: buf, etag: digestHex });
+        return { key, size: buf.byteLength, etag: `"${digestHex}"` };
+      },
+      async head(key: string) {
+        const entry = r2Store.get(key);
+        if (!entry) return null;
+        return { key, size: entry.body.byteLength, etag: `"${entry.etag}"` };
+      },
+      async delete(key: string) {
+        r2Store.delete(key);
+      },
+    } as unknown as R2Bucket;
+
+    const doRequestSizes: number[] = [];
+    const proxiedMailboxDo = {
+      idFromName: (name: string) => env.MAILBOX_DO.idFromName(name),
+      get: (id: DurableObjectId) => {
+        const stub = env.MAILBOX_DO.get(id);
+        return {
+          fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+            const req = input instanceof Request ? input : new Request(input, init);
+            if (req.headers.get("X-Internal-Direct-Uploaded") === "1") {
+              const cloned = req.clone();
+              const bodyBytes = await cloned.arrayBuffer();
+              doRequestSizes.push(bodyBytes.byteLength);
+            }
+            return stub.fetch(req);
+          },
+        };
+      },
+    } as unknown as Env["MAILBOX_DO"];
+
+    const edgeEnv: Env = { ...env, R2_BUCKET: mockR2, MAILBOX_DO: proxiedMailboxDo };
+    const fx = await setupMailbox(edgeEnv);
+    const payload = new Uint8Array(512 * 1024);
+    for (let i = 0; i < payload.length; i += 1024) payload[i] = (i >>> 10) & 0xff;
+    const envelope = await makeDirectEnvelope(payload);
+
+    const res = await fx.call(`${fx.mbPath}/transfers`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": DIRECT_CONTENT_TYPE },
+      body: encodeSingleFrame(envelope, payload),
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json<{ upload_mode: string }>()).upload_mode).toBe("direct");
+
+    // Edge Worker streamed straight to R2_BUCKET with 0 S3 HTTP PUTs and sent only tiny metadata JSON to MAILBOX_DO.
+    expect(r2PutCalls).toBe(1);
+    expect(s3Counts).toEqual({ put: 0, copy: 0, head: 0, get: 0, del: 0 });
+    expect(doRequestSizes).toHaveLength(1);
+    expect(doRequestSizes[0]).toBeLessThan(4096);
+    expect(r2Store.size).toBe(1);
   });
 
   it("uses native R2Bucket binding for put/head/delete when bound on global profile with zero S3 HTTP calls", async () => {
@@ -732,7 +787,7 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
         state.storage.sql.exec<{ used_bytes: number }>("SELECT used_bytes FROM account_state WHERE id = 1").toArray()[0]?.used_bytes ?? 0
       );
 
-    // Case A: Permanent 403 -> 502 storage_error -> conflicting retry rejected -> matching direct retry succeeds without double-charging.
+    // Case A: Permanent 403 fails at Edge BEFORE quota deduction -> 502 storage_error, 0 quota charged -> retry succeeds and charges once.
     const payloadA = utf8Bytes("direct-permanent-403-recovery-payload-A");
     const envA = await makeDirectEnvelope(payloadA);
     failNextS3Put = async () => new Response(null, { status: 403 });
@@ -744,32 +799,10 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
     });
     expect(failRes.status).toBe(502);
     expect((await failRes.json<{ error: string }>()).error).toBe("storage_error");
-    expect(await readUsedBytes()).toBe(payloadA.byteLength);
+    expect(await readUsedBytes()).toBe(0);
 
-    // Cleanup was cleared for definitive 403, and transfer stays pending.
-    const pendingRow = await runInDurableObject(fx.stub, (_inst, state) => ({
-      pending: state.storage.sql
-        .exec<{ direct_pending: number }>("SELECT direct_pending FROM transfers_v2 WHERE transfer_id = ?", envA.transfer_id)
-        .one().direct_pending,
-      cleanup: state.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM fallback_cleanup").one().c,
-    }));
-    expect(pendingRow).toEqual({ pending: 1, cleanup: 0 });
-
-    // Conflicting retry (different payload/envelope with same transfer_id) is rejected with 409.
-    const otherPayload = utf8Bytes("conflicting-direct-retry-payload-bytes");
-    const conflictEnv = await makeDirectEnvelope(otherPayload, { transfer_id: envA.transfer_id });
+    // Retry after storage recovers succeeds and charges quota exactly once.
     failNextS3Put = null;
-    expect(
-      (
-        await fx.call(`${fx.mbPath}/transfers`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": DIRECT_CONTENT_TYPE },
-          body: encodeSingleFrame(conflictEnv, otherPayload),
-        })
-      ).status
-    ).toBe(409);
-
-    // Matching direct retry resumes upload and reuses the original quota debit.
     const resumeRes = await fx.call(`${fx.mbPath}/transfers`, {
       method: "POST",
       headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": DIRECT_CONTENT_TYPE },
@@ -779,7 +812,7 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
     expect((await resumeRes.json<{ upload_mode: string }>()).upload_mode).toBe("direct");
     expect(await readUsedBytes()).toBe(payloadA.byteLength);
 
-    // Completed duplicate is rejected with 409.
+    // Completed duplicate is rejected with 409 without double-charging.
     expect(
       (
         await fx.call(`${fx.mbPath}/transfers`, {
@@ -789,8 +822,9 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
         })
       ).status
     ).toBe(409);
+    expect(await readUsedBytes()).toBe(payloadA.byteLength);
 
-    // Case B: Matching JSON retry on a pending direct upload transitions to presigned without double-charging.
+    // Case B: Permanent 403 followed by JSON presigned retry charges quota once.
     const payloadB = utf8Bytes("direct-permanent-403-presigned-recovery-B");
     const envB = await makeDirectEnvelope(payloadB);
     failNextS3Put = async () => new Response(null, { status: 403 });
@@ -803,7 +837,7 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
         })
       ).status
     ).toBe(502);
-    expect(await readUsedBytes()).toBe(payloadA.byteLength + payloadB.byteLength);
+    expect(await readUsedBytes()).toBe(payloadA.byteLength);
 
     failNextS3Put = null;
     const presignRetry = await fx.call(`${fx.mbPath}/transfers`, {
