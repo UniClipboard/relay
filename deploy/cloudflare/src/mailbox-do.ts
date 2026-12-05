@@ -1150,8 +1150,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (!s3) return jsonErr(503, "s3_not_configured");
 
     const rawContentType = (request.headers.get("Content-Type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-    const isInlineReq = rawContentType === INLINE_CONTENT_TYPE;
-    const isDirectReq = rawContentType === DIRECT_CONTENT_TYPE;
+    const isEdgeUploadedDirect = !releasable && request.headers.get("X-Internal-Direct-Uploaded") === "1";
+    const isInlineReq = !isEdgeUploadedDirect && rawContentType === INLINE_CONTENT_TYPE;
+    const isDirectReq = !isEdgeUploadedDirect && rawContentType === DIRECT_CONTENT_TYPE;
     if (releasable && rawContentType !== "application/json") return jsonErr(415, "unsupported_media_type");
 
     let reservedDirectBudget = 0;
@@ -1168,7 +1169,29 @@ export class MailboxDurableObject extends DurableObject<Env> {
       let inlineCt: Uint8Array | null = null;
       let directCt: Uint8Array | null = null;
       let directDigest: Uint8Array | null = null;
-      if (isInlineReq || isDirectReq) {
+      let edgeDirect: { key: string; size: number; etag: string } | null = null;
+      if (isEdgeUploadedDirect) {
+        const body = await readLimited(request.body, MAX_ENVELOPE_JSON_BYTES + 4096);
+        if (body === null) return jsonErr(413, "envelope_too_large");
+        let parsed: { envelope?: Envelope; direct_key?: unknown; size?: unknown; etag?: unknown };
+        try {
+          parsed = JSON.parse(new TextDecoder().decode(body)) as typeof parsed;
+        } catch {
+          return jsonErr(400, "invalid_json");
+        }
+        if (
+          !parsed?.envelope ||
+          typeof parsed.direct_key !== "string" ||
+          typeof parsed.size !== "number" ||
+          !Number.isSafeInteger(parsed.size) ||
+          typeof parsed.etag !== "string" ||
+          parsed.etag.length === 0
+        ) {
+          return jsonErr(400, "invalid_direct_frame");
+        }
+        env = parsed.envelope;
+        edgeDirect = { key: parsed.direct_key, size: parsed.size, etag: parsed.etag };
+      } else if (isInlineReq || isDirectReq) {
         const maxCtBytes = isDirectReq ? MAX_DIRECT_CIPHERTEXT_BYTES : MAX_INLINE_CIPHERTEXT_BYTES;
         const frameBody = await readLimited(request.body, MAX_ENVELOPE_JSON_BYTES + maxCtBytes + 4);
         if (frameBody === null) return jsonErr(413, "payload_too_large");
@@ -1205,6 +1228,20 @@ export class MailboxDurableObject extends DurableObject<Env> {
         if (env.total_ciphertext_bytes > env.chunk_size + GCM_TAG_SIZE) return jsonErr(400, "size_mismatch");
         if (!Number.isSafeInteger(env.expires_ms) || env.expires_ms <= 0 || env.expires_ms > nowMs + this.maxTtlMs) {
           return jsonErr(400, "invalid_expiry");
+        }
+      }
+
+      if (edgeDirect !== null) {
+        const expectedPrefix = `${s3.objectKey(mailboxId, env.transfer_id, 0)}/direct/`;
+        if (env.total_chunks !== 1) return jsonErr(400, "invalid_chunk_count");
+        if (!edgeDirect.key.startsWith(expectedPrefix)) return jsonErr(400, "invalid_direct_frame");
+        if (edgeDirect.size > MAX_DIRECT_CIPHERTEXT_BYTES) return jsonErr(413, "payload_too_large");
+        if (
+          edgeDirect.size < GCM_TAG_SIZE ||
+          edgeDirect.size !== env.total_ciphertext_bytes ||
+          edgeDirect.size > env.chunk_size + GCM_TAG_SIZE
+        ) {
+          return jsonErr(400, "size_mismatch");
         }
       }
 
@@ -1563,6 +1600,92 @@ export class MailboxDurableObject extends DurableObject<Env> {
         if (Date.now() >= validated.expiresAtMs) {
           await commitExpiredReservation();
           return jsonErr(400, "expired");
+        }
+
+        // Edge-streamed single-RTT direct upload: ciphertext is already verified and stored
+        // in R2/S3 by the Edge Worker, so commit metadata + broadcast in one atomic step.
+        if (edgeDirect !== null) {
+          const snapshot: CommittedChunk = {
+            size: edgeDirect.size,
+            key: edgeDirect.key,
+            etag: edgeDirect.etag,
+          };
+          const signAtMs = Date.now();
+          const canSendGrant = this.activeWebSockets().length > 0 && validated.expiresAtMs - signAtMs >= 1000;
+          const downloadGrant = canSendGrant
+            ? await this.presignDownload(s3, snapshot, validated.expiresAtMs, signAtMs).catch(() => undefined)
+            : undefined;
+          const committedAtMs = Date.now();
+          if (committedAtMs >= validated.expiresAtMs) {
+            await commitExpiredReservation();
+            return jsonErr(400, "expired");
+          }
+
+          const bm = newBitmap(1);
+          setBit(bm, 0);
+          const updatedB64 = encodeBitmap(bm);
+          const { announcedEvt, readyEvt, notificationId } = this.ctx.storage.transactionSync(() => {
+            this.ctx.storage.sql.exec(
+              `INSERT INTO transfers_v2 (
+                transfer_id, sender_hash, envelope_json, chunk_sizes_json,
+                available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile, direct_pending
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+              env.transfer_id,
+              sender.token_hash,
+              envJson,
+              JSON.stringify({ "0": snapshot }),
+              updatedB64,
+              env.total_chunks,
+              env.chunk_size,
+              env.total_ciphertext_bytes,
+              validated.expiresAtMs,
+              storageProfile
+            );
+            markReservationCommittedSql();
+            const notificationId = this.ctx.storage.sql.exec<{ notification_id: string }>(
+              `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
+               VALUES (?, ?, ?, ?)
+               RETURNING notification_id`,
+              crypto.randomUUID().replaceAll("-", ""),
+              env.transfer_id,
+              committedAtMs + NOTIFICATION_RETRY_MS,
+              NOTIFICATION_RETRY_MS
+            ).toArray()[0]?.notification_id;
+            const announcedEvt = this.recordEvent({
+              event: "transfer_announced",
+              transfer_id: env.transfer_id,
+              envelope: env,
+              available_bitmap: updatedB64,
+              expires_at_ms: validated.expiresAtMs,
+            });
+            const readyEvt = this.recordEvent({
+              event: "chunk_ready",
+              transfer_id: env.transfer_id,
+              chunk_index: 0,
+              available_bitmap: updatedB64,
+              expires_at_ms: validated.expiresAtMs,
+            });
+            return { announcedEvt, readyEvt, notificationId };
+          });
+
+          await this.scheduleNextAlarm();
+          this.broadcastEvent(announcedEvt);
+          this.broadcastEvent(
+            readyEvt,
+            downloadGrant,
+            notificationId ? { notification_id: notificationId, envelope: env } : undefined
+          );
+          const notifCount = this.notificationWebSockets().length;
+          if (notificationId) {
+            console.info({ relay_step: "notification_publish", subscriber_count: notifCount });
+          }
+
+          return Response.json({
+            transfer_id: env.transfer_id,
+            expires_at_ms: validated.expiresAtMs,
+            max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
+            upload_mode: "direct",
+          });
         }
 
         // Single-RTT edge direct upload: persist transfer metadata and cleanup guard inside the barrier,

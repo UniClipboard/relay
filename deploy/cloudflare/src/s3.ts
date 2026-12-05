@@ -145,6 +145,10 @@ export class S3Client {
     return this.cfg.presignTtlSec;
   }
 
+  get hasR2Binding(): boolean {
+    return Boolean(this.r2);
+  }
+
   objectKey(mailboxId: string, transferId: string, index: number): string {
     return `${this.cfg.keyPrefix}/${mailboxId}/transfers/${transferId}/chunks/${index}`;
   }
@@ -254,7 +258,53 @@ export class S3Client {
         if (timer !== undefined) clearTimeout(timer);
       }
     }
-    const resp = await this.signedFetch("PUT", key, nowMs, { "x-amz-content-sha256": bytesToHex(digest) }, body);
+    const resp = await this.signedFetch("PUT", key, nowMs, { "x-amz-content-sha256": bytesToHex(digest) }, body, timeoutMs);
+    const etag = (resp.headers.get("ETag") ?? "").replace(/^"|"$/g, "");
+    await resp.body?.cancel();
+    if (!resp.ok) {
+      throw new S3Error(`S3 PUT failed with status ${resp.status}`, resp.status);
+    }
+    return etag;
+  }
+
+  async putObjectStream(
+    key: string,
+    body: ReadableStream<Uint8Array>,
+    contentLength: number,
+    digestHex: string,
+    nowMs = Date.now(),
+    timeoutMs = STORAGE_REQUEST_TIMEOUT_MS
+  ): Promise<string> {
+    if (this.r2) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const putPromise = this.r2.put(key, body, { sha256: digestHex });
+      void putPromise.then(() => undefined, () => undefined);
+      try {
+        const obj = await Promise.race([
+          putPromise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new S3Error("R2 PUT timed out", 408)), timeoutMs);
+          }),
+        ]);
+        if (!obj) {
+          throw new S3Error("R2 PUT returned no object", 502);
+        }
+        return obj.etag.replace(/^"|"$/g, "");
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+    const resp = await this.signedFetch(
+      "PUT",
+      key,
+      nowMs,
+      {
+        "content-length": String(contentLength),
+        "x-amz-content-sha256": digestHex,
+      },
+      body,
+      timeoutMs
+    );
     const etag = (resp.headers.get("ETag") ?? "").replace(/^"|"$/g, "");
     await resp.body?.cancel();
     if (!resp.ok) {
@@ -303,7 +353,8 @@ export class S3Client {
     key: string,
     nowMs: number,
     extraHeaders: Record<string, string> = {},
-    body?: Uint8Array
+    body?: Uint8Array | ReadableStream<Uint8Array>,
+    timeoutMs = STORAGE_REQUEST_TIMEOUT_MS
   ): Promise<Response> {
     const { amzDate, dateStamp } = formatAmzDate(nowMs);
     const scope = `${dateStamp}/${this.cfg.region}/s3/aws4_request`;
@@ -342,7 +393,7 @@ export class S3Client {
       headers: { ...headers, Authorization: authHeader },
       body,
       redirect: "manual",
-      signal: AbortSignal.timeout(STORAGE_REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   }
 
