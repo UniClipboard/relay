@@ -240,6 +240,44 @@ func run(check func(string, func() string)) {
 		require(status == http.StatusNotFound, fmt.Sprintf("unowned delete status %d", status))
 		return "same registration; unowned mutation rejected"
 	})
+	check("concurrent-retries-and-owner-rate-limit", func() string {
+		_, signer, err := ed25519.GenerateKey(rand.Reader)
+		require(err == nil, "generate isolated quota owner")
+		quotaOwner := owner(signer)
+		_, node := newDialKey("quota")
+		first := e.register(quotaOwner, node, "dialer")
+		const concurrency = 8
+		results := make(chan string, concurrency)
+		for range concurrency {
+			go func() {
+				var id string
+				defer func() {
+					if recover() != nil {
+						id = ""
+					}
+					results <- id
+				}()
+				id = e.register(quotaOwner, node, "dialer").ID
+			}()
+		}
+		var same int
+		for range concurrency {
+			if <-results == first.ID {
+				same++
+			}
+		}
+		require(same == concurrency, "concurrent retries changed the registration identity")
+		body := nodeBody(node, "dialer")
+		const ownerNonceLimit = 256
+		for request := 1 + concurrency; request < ownerNonceLimit; request++ {
+			status, reg := e.request(quotaOwner, "POST", enrollPath, body, "", e.key, false)
+			require(status == http.StatusOK && reg.ID == first.ID, "requests within the owner budget remain idempotent")
+		}
+		status, _ := e.request(quotaOwner, "POST", enrollPath, body, "", e.key, false)
+		require(status == http.StatusTooManyRequests, "request beyond the owner budget was admitted")
+		require(e.register(second, dialPub, "dialer").ID == dial.ID, "one owner exhausted another owner's budget")
+		return fmt.Sprintf("%d concurrent replies reused one registration; the %d-request owner budget was isolated", concurrency, ownerNonceLimit)
+	})
 	nonce := base64.RawURLEncoding.EncodeToString([]byte("repeat-fixture!!"))
 	check("reject-invalid-signatures-and-replay", func() string {
 		body := nodeBody(otherPub, "dialer")
