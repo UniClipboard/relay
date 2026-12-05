@@ -1,0 +1,28 @@
+# syntax=docker/dockerfile:1.7
+# SPDX-License-Identifier: AGPL-3.0-only
+
+FROM golang:1.24-alpine AS admission-builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/p2p-relay ./cmd/p2p-relay
+COPY internal ./internal
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/p2p-relay ./cmd/p2p-relay \
+    && install -d -m 0700 -o 65532 -g 65532 /out/volume/admission
+
+FROM gcr.io/distroless/static-debian12:nonroot AS admission
+COPY --from=admission-builder /out/p2p-relay /p2p-relay
+COPY --from=admission-builder --chown=65532:65532 /out/volume /var/lib
+USER 65532:65532
+ENTRYPOINT ["/p2p-relay"]
+
+FROM golang:1.27.4-alpine AS derper-builder
+ENV GOBIN=/out
+RUN CGO_ENABLED=0 go install tailscale.com/cmd/derper@v1.103.0-pre.0.20260916030321-a2263542f260
+
+FROM alpine:3.23 AS derper
+RUN apk add --no-cache ca-certificates curl \
+    && install -d -m 0700 -o 65532 -g 65532 /var/lib/derper /var/lib/derper/certs
+COPY --from=derper-builder /out/derper /usr/local/bin/derper
+USER 65532:65532
+ENTRYPOINT ["derper"]

@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+{
+	auto_https disable_redirects
+	log {
+		level ERROR
+		format filter {
+			wrap json
+			fields {
+				request delete
+			}
+		}
+	}
+}
+
+http://{$P2P_HTTP_HOSTNAME} {
+	respond 404
+}
+
+https://{$P2P_HTTP_HOSTNAME}:8443 {
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
+
+	route {
+		@enrollment path /v1/relay/discovery /v1/p2p/derpmap.json /v1/p2p/nodes /v1/p2p/nodes/*
+		reverse_proxy @enrollment admission:8081
+		import /etc/caddy/routes/*.caddy
+		respond 404
+	}
+
+	handle_errors {
+		respond "Service unavailable" 503
+	}
+}

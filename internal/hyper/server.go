@@ -4,7 +4,7 @@
 // Clients upload and download AES-256-GCM ciphertext chunks directly against
 // configured S3-compatible object storage (Tencent COS, Cloudflare R2, AWS S3,
 // Aliyun OSS, MinIO) via short-lived SigV4 presigned URLs. The relay server
-// handles only authentication, metadata, SSE notifications, HeadObject commit
+// handles only authentication, metadata, mailbox events, HeadObject commit
 // verification, and immediate DeleteObject cleanup.
 package hyper
 
@@ -13,7 +13,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -58,7 +57,7 @@ type Config struct {
 	MaxSendersPerMailbox int
 	// MaxTransfersPerMailbox caps concurrent active transfers per mailbox (default 32).
 	MaxTransfersPerMailbox int
-	// KeepaliveInterval sets SSE comment heartbeat cadence (default 25s).
+	// KeepaliveInterval sets the event-stream keepalive cadence (default 25s).
 	KeepaliveInterval time.Duration
 	// Now overrides time.Now for tests.
 	Now func() time.Time
@@ -81,7 +80,7 @@ type ChunkUploadGrant struct {
 	ExpiresAtMs int64             `json:"expires_at_ms"`
 }
 
-// SSEEvent is one server-sent event delivered on GET .../events.
+// SSEEvent is a mailbox event delivered on GET .../events.
 type SSEEvent struct {
 	ID              string                `json:"id"`
 	Event           string                `json:"event"`
@@ -112,17 +111,12 @@ type cleanupTarget struct {
 	indices    []int
 }
 
-type sseSubscriber struct {
-	ch   chan SSEEvent
-	done chan struct{}
-}
-
 type mailboxState struct {
 	senders   map[string]*senderRecord
 	transfers map[string]*storedTransfer
 	nextEvtID uint64
 	history   []SSEEvent
-	subs      map[*sseSubscriber]struct{}
+	subs      map[*eventSubscriber]struct{}
 }
 
 // Server implements the Direct-to-S3 Hyper Relay HTTP API microservice.
@@ -206,7 +200,7 @@ func (s *Server) ActiveTransferCount() int {
 	return total
 }
 
-// Close stops active SSE streams.
+// Close stops active event streams.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -527,7 +521,7 @@ func (s *Server) mailboxLocked(id string, create bool) *mailboxState {
 		mb = &mailboxState{
 			senders:   map[string]*senderRecord{},
 			transfers: map[string]*storedTransfer{},
-			subs:      map[*sseSubscriber]struct{}{},
+			subs:      map[*eventSubscriber]struct{}{},
 		}
 		s.mailboxes[id] = mb
 	}
@@ -558,7 +552,11 @@ func (s *Server) publishLocked(mb *mailboxState, evt SSEEvent) {
 		select {
 		case sub.ch <- evt:
 		default:
-			// Slow consumer: receiver can resync via ListTransfers.
+			if sub.closeOnOverflow {
+				// Reconnect and replay instead of leaving a gap in the stream.
+				delete(mb.subs, sub)
+				close(sub.done)
+			}
 		}
 	}
 }
@@ -1079,97 +1077,6 @@ func (s *Server) handleDeleteTransfer(w http.ResponseWriter, r *http.Request, ma
 		s.deleteObjects(r.Context(), []cleanupTarget{*target})
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, mailboxID string) {
-	if code, err := s.verifyOwner(r, mailboxID, nil); err != nil {
-		writeErr(w, code, "unauthorized")
-		return
-	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeErr(w, http.StatusInternalServerError, "streaming_unsupported")
-		return
-	}
-	var afterID uint64
-	if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
-		if parsed, err := strconv.ParseUint(raw, 10, 64); err == nil {
-			afterID = parsed
-		}
-	}
-
-	sub := &sseSubscriber{ch: make(chan SSEEvent, 64), done: make(chan struct{})}
-	var backlog []SSEEvent
-
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		writeErr(w, http.StatusServiceUnavailable, "closing")
-		return
-	}
-	mb := s.mailboxLocked(mailboxID, true)
-	if afterID > 0 {
-		for _, ev := range mb.history {
-			if id, err := strconv.ParseUint(ev.ID, 10, 64); err == nil && id > afterID {
-				backlog = append(backlog, ev)
-			}
-		}
-	}
-	mb.subs[sub] = struct{}{}
-	s.mu.Unlock()
-
-	defer func() {
-		s.mu.Lock()
-		if mb := s.mailboxes[mailboxID]; mb != nil {
-			delete(mb.subs, sub)
-		}
-		s.mu.Unlock()
-	}()
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, ": connected\n\n")
-	flusher.Flush()
-
-	writeEvt := func(ev SSEEvent) bool {
-		b, err := json.Marshal(ev)
-		if err != nil {
-			return true
-		}
-		if _, err := fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.ID, ev.Event, b); err != nil {
-			return false
-		}
-		flusher.Flush()
-		return true
-	}
-
-	for _, ev := range backlog {
-		if !writeEvt(ev) {
-			return
-		}
-	}
-
-	ticker := time.NewTicker(s.cfg.KeepaliveInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-sub.done:
-			return
-		case ev := <-sub.ch:
-			if !writeEvt(ev) {
-				return
-			}
-		case <-ticker.C:
-			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
-				return
-			}
-			flusher.Flush()
-		}
-	}
 }
 
 func readLimited(r io.Reader, limit int64) ([]byte, error) {

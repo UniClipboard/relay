@@ -2,6 +2,10 @@
 
 This document defines the Direct-to-S3 Relay HTTP API implemented by both Go `hyper-relay` (`cmd/hyper-relay`) and the Cloudflare Worker (`deploy/cloudflare`).
 
+## Go Hyper event transport
+
+The standalone Go Hyper process accepts both WebSocket and legacy SSE on the signed mailbox events route. A WebSocket client sends text `ping` and receives text `pong`. Event text frames carry `{id,event,data}`, where `data` contains the existing mailbox event fields. Both transports use the same live event source and bounded `Last-Event-ID` replay. Go Hyper serves presigned S3 transfers and omits the inline transfer and per-subscription response headers. The inline paths below describe the Cloudflare Worker.
+
 ## Design Goal
 
 For ordinary transfers, clients upload and download AES-256-GCM ciphertext chunks directly against S3-compatible object storage (Tencent COS, Cloudflare R2, AWS S3, Aliyun OSS, MinIO, Backblaze B2) using short-lived AWS SigV4 presigned URLs. For eligible online short-text transfers (`<= 64 KiB` single chunk with active `?inline=1` Owner-Auth SSE subscribers and no legacy subscribers), the Cloudflare Worker also supports the zero-S3 [Online Short-Text E2EE Inline Path](#online-short-text-e2ee-inline-path-cloudflare-worker). The official Cloudflare Worker also accepts authenticated ciphertext uploads when a sender cannot use direct storage. The relay handles authentication, quota, transfer expiry, SSE, commit verification, and object cleanup.

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Use after docker-compose.yml and docker-compose.derp.yml.
+services:
+  hyper:
+    ports: !reset []
+    environment:
+      HYPER_ORIGIN: "https://${P2P_HTTP_HOSTNAME:?P2P_HTTP_HOSTNAME is required}:8443"
+  ingress:
+    volumes:
+      - ./deploy/self-hosted/hyper.caddy:/etc/caddy/routes/hyper.caddy:ro

@@ -120,8 +120,8 @@ func main() {
 		<-sweepDone
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
 		_ = srv.Close()
+		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
 	logger.Info(

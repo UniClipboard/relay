@@ -645,7 +645,7 @@ func OwnerAuthPayload(relayOrigin, method, pathAndQuery, timestamp, nonce string
 	), nil
 }
 
-// OwnerAuthHeaders are the HTTP headers required for mailbox owner authentication.
+// OwnerAuthHeaders are the HTTP headers required for signed relay requests.
 type OwnerAuthHeaders struct {
 	PubKey    string
 	Timestamp string
@@ -683,6 +683,20 @@ func SignOwnerAuth(owner Signer, relayOrigin, method, pathAndQuery string, body 
 // VerifyOwnerAuth verifies Owner Auth headers against expectedMailboxID and now.
 // Returns the decoded 32-byte Ed25519 public key on success.
 func VerifyOwnerAuth(relayOrigin, expectedMailboxID, method, pathAndQuery string, body []byte, hdr OwnerAuthHeaders, now time.Time) ([]byte, error) {
+	pk, err := VerifyOwnerSignature(relayOrigin, method, pathAndQuery, body, hdr, now)
+	if err != nil {
+		return nil, err
+	}
+	derived, err := DeriveMailboxID(relayOrigin, pk)
+	if err != nil || subtle.ConstantTimeCompare([]byte(derived), []byte(expectedMailboxID)) != 1 {
+		return nil, ErrBadKey
+	}
+	return pk, nil
+}
+
+// VerifyOwnerSignature authenticates an HTTP request and returns the signing
+// public key. The caller must check ownership of the requested resource.
+func VerifyOwnerSignature(relayOrigin, method, pathAndQuery string, body []byte, hdr OwnerAuthHeaders, now time.Time) ([]byte, error) {
 	pk, err := b64.DecodeString(hdr.PubKey)
 	if err != nil || len(pk) != ed25519.PublicKeySize {
 		return nil, ErrBadKey
@@ -695,19 +709,12 @@ func VerifyOwnerAuth(relayOrigin, expectedMailboxID, method, pathAndQuery string
 	if err != nil {
 		return nil, ErrExpired
 	}
-	skew := now.Unix() - ts
-	if skew < 0 {
-		skew = -skew
-	}
-	if time.Duration(skew)*time.Second > OwnerAuthMaxSkew {
+	skew := int64(OwnerAuthMaxSkew / time.Second)
+	if ts < now.Unix()-skew || ts > now.Unix()+skew {
 		return nil, ErrExpired
 	}
 	if len(hdr.Nonce) < 8 || len(hdr.Nonce) > 128 {
 		return nil, ErrInvalidInput
-	}
-	derived, err := DeriveMailboxID(relayOrigin, pk)
-	if err != nil || subtle.ConstantTimeCompare([]byte(derived), []byte(expectedMailboxID)) != 1 {
-		return nil, ErrBadKey
 	}
 	bodySum := sha256.Sum256(body)
 	payload, err := OwnerAuthPayload(relayOrigin, method, pathAndQuery, hdr.Timestamp, hdr.Nonce, bodySum)
