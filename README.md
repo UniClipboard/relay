@@ -9,7 +9,7 @@ No Web UI or management dashboard is included. **Hyper Relay** issues short-live
 | Service | Status | Responsibility |
 |---|---|---|
 | **Hyper Relay** (`cmd/hyper-relay`, `deploy/cloudflare`) | **Implemented** | Zero-knowledge E2EE control plane ([API v2 Direct-to-S3](docs/hyper-api-v2.md)). Handles Ed25519 Owner Auth + 120s nonce anti-replay, delivery token hashes, short-lived S3 SigV4 presigned `PUT`/`GET` URL issuance, `HeadObject` commit validation, WebSocket and legacy SSE with `Last-Event-ID` replay, and immediate `DeleteObject` cleanup on ACK/DELETE/TTL. |
-| **P2P Relay** (`cmd/p2p-relay` and upstream `derper`) | **Implementation under acceptance** | Tailcat packet relay and a separate node enrollment service. Enrollment uses shared `internal/auth` policy. |
+| **P2P Relay** (`cmd/p2p-relay` and upstream `derper`) | **Implementation under acceptance** | Tailcat packet relay with a separate [node enrollment service](cmd/p2p-relay/README.md). Enrollment uses shared `internal/auth` policy. |
 
 See [docs/architecture.md](docs/architecture.md) and [docs/hyper-api-v2.md](docs/hyper-api-v2.md) for full details.
 
@@ -48,7 +48,27 @@ Because ciphertext bytes flow directly between devices and COS/S3/R2, even a min
 
    For the optional local S3 profile, build and load a MinIO image from [upstream source](https://github.com/minio/minio/releases/tag/RELEASE.2025-10-15T17-29-55Z). Set `MINIO_IMAGE` to the local tag, set the internal and public S3 endpoints, and add `--profile minio`.
 
-3. Place a TLS-terminating reverse proxy (Caddy/Nginx) in front of `127.0.0.1:8080`, set `HYPER_ORIGIN=https://your-relay-domain`, and disable proxy buffering on `/v1/relay/mailboxes/*/events` (SSE).
+3. Place a TLS-terminating reverse proxy (Caddy/Nginx) in front of `127.0.0.1:8080`. Set `HYPER_ORIGIN` to the public HTTPS URL. Forward WebSocket upgrades and disable SSE buffering on the mailbox events endpoint.
+
+### Managed DERP Compose profiles
+
+For the bundled direct-port layout, set `P2P_HTTP_HOSTNAME` and `P2P_DERP_HOSTNAME` to two DNS-only names that point to the host. Set a nonempty `RELAY_ACCESS_KEY`. The layout uses TCP 80 for HTTP-01, TCP 8443 for discovery and Hyper, TCP 443 for DERP, and UDP 3478 for STUN. Clients use `https://<P2P_HTTP_HOSTNAME>:8443` as their Relay URL.
+
+For DERP alone, run:
+
+```sh
+docker compose -f docker-compose.derp.yml up -d --build
+docker compose -f docker-compose.derp.yml exec admission /p2p-relay healthcheck
+```
+
+For Hyper and DERP together, configure the S3 settings above and run:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.derp.yml \
+  -f docker-compose.combined.yml up -d --build
+```
+
+Verify certificate issuance and a real client transfer on the target host before using the configuration. The [admission service guide](cmd/p2p-relay/README.md#runtime-configuration) lists the map and enrollment settings.
 
 ---
 
