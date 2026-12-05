@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -168,6 +169,17 @@ func (a *StaticAuthorizer) Summary() ConfigSummary {
 		HasAccessKey:       a.hasAccessKey,
 		AllowedPubKeyCount: len(a.allowedPubKeys),
 	}
+}
+
+// AccessKeyGeneration identifies the configured key for binding durable
+// authorization state to the current credentials. An empty value means the
+// instance has no static access key.
+func (a *StaticAuthorizer) AccessKeyGeneration() string {
+	if a == nil || !a.hasAccessKey {
+		return ""
+	}
+	sum := sha256.Sum256(append([]byte("unic/relay-access-key-generation/v1\x00"), a.accessKeyDigest[:]...))
+	return hex.EncodeToString(sum[:])
 }
 
 // AuthorizeAccessKey verifies the presented X-Unic-Relay-Key against the stored
