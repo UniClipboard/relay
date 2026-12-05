@@ -21,7 +21,7 @@ Unchanged from Hybrid Relay Contract 0035 (`vectors/hybrid-relay-v1.json`):
 | Method & Path | Auth | Description |
 |---|---|---|
 | `GET /healthz` | None | Returns `{"status":"ok","service":"hyper-relay","storage":"s3-direct"}` |
-| `POST /v1/relay/mailboxes/{mailbox_id}/reserved-transfers` | `Bearer <token>` and a projected `X-Unic-Relay-Key` | Create a [single-chunk transfer with releasable quota](#releasable-quota-cloudflare-worker). |
+| `POST /v1/relay/mailboxes/{mailbox_id}/reserved-transfers` | `Bearer <token>` and an account `X-Unic-Relay-Key` | Create a [single-chunk transfer with releasable quota](#releasable-quota-cloudflare-worker). |
 | `PUT /v1/relay/mailboxes/{mailbox_id}/senders/{token_hash}` | Owner Auth | Register/update sender delivery token hash and optional `max_bytes` (`204`) |
 | `DELETE /v1/relay/mailboxes/{mailbox_id}/senders/{token_hash}` | Owner Auth | Revoke sender delivery token hash (`204`) |
 | `POST /v1/relay/mailboxes/{mailbox_id}/transfers` | `Bearer <token>` | Create transfer (unified for 1-chunk and multi-chunk transfers). Accepts either `Envelope` JSON (`upload_mode: "presigned"`, inline `upload_urls` for up to 16 chunks) or `application/vnd.unic.relay-inline-v1` (`EncodeSingleFrame`: `u32_be(len(env_json)) || env_json || ct0` for single-chunk `<= 64 KiB` ciphertext). When the mailbox has >= 1 live `inline=1` SSE subscriber and 0 legacy subscribers, and `inline_chunks` stays within the fixed `1 MiB` mailbox budget, the Cloudflare Worker stores `ct0` transiently in `inline_chunks`, pushes `inline_chunk_b64` on live SSE, and returns `upload_mode: "inline"` with zero S3 calls; otherwise it downgrades in the same RTT to `upload_mode: "presigned"`. |
@@ -47,9 +47,11 @@ PUT grant signs the exact ciphertext `Content-Length`. Use the existing
 `/transfers/{transfer_id}` routes for grant refresh, fallback PUT, commit,
 download, ACK and DELETE.
 
-The Worker requires a projected account credential and active local quota
-authority. Unsupported or Cloud-authoritative Workers return `404`. Paused
+This route is available on a registered official Worker and on a Worker with
+active local quota authority. It requires a valid account credential.
+Unregistered Cloud-authoritative Workers return `404`. Paused single-owner
 authority returns `503 quota_handoff_in_progress` with `Retry-After: 5`.
+Registered nodes in drain return `503 relay_draining` for new creates.
 An accepted create immediately reduces the available Relay balance by the
 full ciphertext size. A staged PUT does not count as billable use. The
 mailbox records billable use when it publishes the committed ciphertext.
@@ -60,7 +62,7 @@ return `503 quota_unavailable`. Retry the same request. The mailbox retries
 the recorded decision in the background.
 
 For a detached sender cancellation, use the existing DELETE route with
-`X-Unic-Relay-Reservation-Cancel: 1`. Authenticate with a projected Relay
+`X-Unic-Relay-Reservation-Cancel: 1`. Authenticate with an account Relay
 credential and the registered delivery token. The Worker echoes the header on
 successful explicit cancellation:
 
@@ -90,15 +92,17 @@ legacy create endpoint continues to debit managed quota at create time.
 
 The account ledger checks current-month used bytes plus holds from that
 month. Cloud usage shows settled debits and can lag the Relay balance.
-Only a positive final charge is sent to Cloud. It uses the original
-reservation ID and billing month. Authority rollback remains paused until
-outstanding holds resolve and final debits settle.
+The billing month and admission path are fixed when a reservation is accepted.
+Registered official nodes deliver both charges and releases to Cloud through
+their original lease or synchronous reservation. Single-owner authority
+rollback remains paused until outstanding holds resolve and final debits settle.
 
 ## Official Relay Upload Fallback
 
-At `https://relay.uniclipboard.app`, the Cloudflare Worker includes an optional `"relay_upload_fallback": true` field in a successful create response. A missing field or a value other than `true` means the client uses direct uploads. The response keeps `"upload_mode": "presigned"` and the existing upload grants.
+At the global Relay origin and registered official Relay origins, the
+Cloudflare Worker includes an optional `"relay_upload_fallback": true` field in a successful create response. A missing field or a value other than `true` means the client uses direct uploads. The response keeps `"upload_mode": "presigned"` and the existing upload grants.
 
-1. Try the presigned PUT first. If the storage transport reports `address_blocked` and the transfer advertises support, make one fallback attempt before abort cleanup. Use only the canonical official HTTPS origin.
+1. Try the presigned PUT first. If the storage transport reports `address_blocked` and the transfer advertises support, make one fallback attempt before abort cleanup. Use the trusted official HTTPS origin that admitted the transfer.
 2. Send `PUT /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}/upload` using the authenticated Relay transport and its redirect policy. Send the usual `X-Unic-Relay-Key`, the transfer's `Authorization: Bearer <delivery_token>`, and the original encrypted chunk as the raw `application/octet-stream` body. The client constructs the path locally.
 3. On `204`, call the existing commit operation. The upload stages the object in the transfer's persisted storage profile. Commit snapshots the object, updates the bitmap, and publishes `chunk_ready`. Receivers download the snapshot using presigned GET and perform their existing ciphertext verification.
 
@@ -144,7 +148,7 @@ The Cloudflare Worker advertises `X-Unic-Relay-Direct-Max-Bytes: 2097168` (`2 Mi
 1. **Request Wire Format**: Send `POST /v1/relay/mailboxes/{mailbox_id}/transfers` with `Authorization: Bearer <delivery_token>`, `Content-Type: application/vnd.unic.relay-direct-v1`, and the same `EncodeSingleFrame(envelope, ct0)` binary frame (`u32_be(len(env_json)) || env_json || ct0`) used by the inline path.
 2. **Pre-Quota Validation & Memory Budget**: Before reserving quota, the Worker checks the per-mailbox in-flight upload budget (`429 upload_busy` with `Retry-After: 1` when saturated) and rejects malformed frames (`400 invalid_direct_frame`), oversized ciphertexts (`413 payload_too_large` above `2097168` bytes), `total_chunks !== 1` (`400 invalid_chunk_count`), length mismatches (`400 size_mismatch`), and `SHA-256(ct0) !== envelope.chunk_hashes[0]` (`400 chunk_hash_mismatch`).
 3. **Edge-Streamed Upload, Atomic Commit & Receiver Compatibility**: The Edge Worker parses only the `4 + len(env_json)` frame header from the incoming request stream, validates the envelope, and immediately pipes the remaining ciphertext stream (`FixedLengthStream`) directly to a private object key (`.../chunks/0/direct/<uuid>`) using the native R2 binding on the official `global` profile (or streaming SigV4 `PUT` on `cn` / self-hosted profiles) while concurrently computing `SHA-256` via `crypto.DigestStream`. Ciphertext bytes never traverse `MailboxDurableObject`. Once the stream finishes and `SHA-256(ct0) == envelope.chunk_hashes[0]` is verified, the Edge Worker sends a single metadata-only finalize RPC (`X-Internal-Direct-Uploaded: 1`) to `MailboxDurableObject`, which reserves quota, commits chunk `0`, emits `transfer_announced` (`available_bitmap: "AQ"`) and `chunk_ready` (`chunk_index: 0`, `available_bitmap: "AQ"`, with `notification_id` included only for WebSocket receivers connected with `notification_ack=1` and a conditional live `download_grant` that may be absent—receivers must use the authenticated chunk download endpoint when no grant is present), and returns `200` with `{"transfer_id", "expires_at_ms", "max_chunk_bytes", "upload_mode": "direct"}` (no `upload_urls`; no follow-up `PUT` or `/commit` call). If `MailboxDurableObject` rejects finalize, the Edge Worker deletes the uploaded object immediately.
-4. **Same-RTT Downgrade**: If the storage `PUT` fails transiently (5xx / `408` / `429`), the Edge Worker cleans up the direct key and downgrades in the same RTT to `upload_mode: "presigned"` with `upload_urls` (and `relay_upload_fallback: true` on the official origin) so the sender can complete via standard presigned upload. Permanent 4xx storage rejections return `502 storage_error` without deducting quota.
+4. **Same-RTT Downgrade**: If the storage `PUT` fails transiently (5xx / `408` / `429`), the Edge Worker cleans up the direct key and downgrades in the same RTT to `upload_mode: "presigned"` with `upload_urls` (and `relay_upload_fallback: true` on official origins) so the sender can complete via standard presigned upload. Permanent 4xx storage rejections return `502 storage_error` without deducting quota.
 
 ## Online Short-Text E2EE Inline Path (Cloudflare Worker)
 

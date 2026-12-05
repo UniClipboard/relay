@@ -42,6 +42,14 @@
       {
         "name": "AUTHORITY_DO",
         "class_name": "QuotaAuthorityDurableObject"
+      },
+      {
+        "name": "NODE_REGISTRATION_DO",
+        "class_name": "NodeRegistrationDurableObject"
+      },
+      {
+        "name": "LEASE_ACCOUNT_DO",
+        "class_name": "LeaseAccountDurableObject"
       }
     ]
   },
@@ -53,6 +61,10 @@
     {
       "tag": "v2",
       "new_sqlite_classes": ["CredentialDurableObject", "AccountDurableObject", "QuotaAuthorityDurableObject"]
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": ["NodeRegistrationDurableObject", "LeaseAccountDurableObject"]
     }
   ],
   // Non-secret runtime defaults for self-hosters / Deploy to Cloudflare button.
@@ -119,6 +131,14 @@
           {
             "name": "AUTHORITY_DO",
             "class_name": "QuotaAuthorityDurableObject"
+          },
+          {
+            "name": "NODE_REGISTRATION_DO",
+            "class_name": "NodeRegistrationDurableObject"
+          },
+          {
+            "name": "LEASE_ACCOUNT_DO",
+            "class_name": "LeaseAccountDurableObject"
           }
         ]
       },
