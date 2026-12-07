@@ -110,6 +110,43 @@ binding uses the same URL path, bearer secret, request body, and response
 handling. Deployments without the binding call `CLOUD_VERIFY_URL` over HTTP
 as before. A failed call over the binding follows the existing error path.
 
+#### Registered Official Nodes
+
+Set the Worker secret `RELAY_MANAGEMENT_KEY` to a generated key of at least 32
+characters on a new official node. Set `RELAY_ORIGIN` to its canonical public
+HTTPS origin. Add the origin and management key in Cloud administration.
+Cloud calls `POST /_internal/registration` to provision the node ID, Cloud
+origin, and node bearer credential. The Worker protects the persisted
+credential with the management key. Keep that key with the node configuration.
+Enable the registered node in Cloud after the handshake succeeds.
+
+The registered Worker uses the node bearer and `X-Relay-Node-Id` when authenticating
+device credentials and manual keys against Cloud. Positive decisions expire
+within the configured cache TTL, five minutes, or the credential expiry,
+whichever comes first. Cloud reserves grants against the same monthly balance
+as synchronous reservations. The account Durable Object journals the admission
+path before charging a transfer. A failed response leaves that path and its
+reservation ID intact for retry.
+
+The Worker stops local admission when a lease expires. It settles against the
+lease's original UTC month, and confirms the final usage only after terminal
+decisions for all outstanding releasable reservations. Active accounts trigger a
+renewal when usage and holds reach 70% of the grant. A transfer that does not fit
+in an active lease uses one full synchronous reservation. A confirmed quota
+denial returns `429 monthly_quota_exceeded`. An unavailable Cloud returns
+`503 quota_unavailable` when local admission cannot proceed.
+
+Move a node to **Draining** in Cloud before retiring it. This stops new transfers
+and sender registrations. Existing upload, download, mailbox read, and receipt
+requests continue to use that origin. Disable the node after its transfers and
+pending accounting have drained. Keep the Worker and its Durable Object storage
+available for any further settlement reconciliation.
+
+Production continues to use Cloud's authoritative ledger in `mode = "cloud"`.
+The current global deployment keeps its existing verification and reservation
+flow until it is explicitly registered. A registered node uses on-demand
+verification and leases from first use.
+
 #### Local Credential Projection & Authority Handoff
 
 To decouple the transfer request chain from synchronous `uc-cloud` calls with
@@ -191,4 +228,5 @@ cd deploy/cloudflare
 npm run cf-typegen
 npm run typecheck
 npm test
+npm test -- test/official-lease-e2e.test.ts
 ```

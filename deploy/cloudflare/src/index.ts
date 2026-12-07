@@ -22,6 +22,8 @@ import {
   validTransferId,
   VERSION,
 } from "./crypto";
+import { leaseAccount } from "./lease-do";
+import { getNodeRegistry, handleNodeRegistration } from "./node-registration";
 import {
   type AccountProjectionEvent,
   type AuthorityStateSnapshot,
@@ -47,6 +49,9 @@ export {
   CredentialDurableObject,
   QuotaAuthorityDurableObject,
 } from "./quota-do";
+
+export { LeaseAccountDurableObject } from "./lease-do";
+export { NodeRegistrationDurableObject } from "./node-registration";
 
 type RelayEnv = Env & AuthEnv;
 
@@ -773,6 +778,14 @@ export default {
         );
       }
 
+      if (url.pathname === "/_internal/registration" || url.pathname === "/_internal/registration/state") {
+        return await handleNodeRegistration(request, env, url.pathname.endsWith("/state"));
+      }
+      const useOfficialNode = Boolean(env.RELAY_MANAGEMENT_KEY?.trim());
+      if (useOfficialNode && url.pathname.startsWith("/_internal/")) {
+        return Response.json({ error: "not_found" }, { status: 404 });
+      }
+
       if (url.pathname === "/_internal/projection") {
         return handleInternalProjection(request, env);
       }
@@ -806,7 +819,11 @@ export default {
         );
       }
 
-      const authorityManaged = isAuthorityManaged(env);
+      const node = useOfficialNode ? await getNodeRegistry(env).getNode() : null;
+      if (useOfficialNode && (!node || (!node.enabled && !node.draining) || node.origin !== url.origin)) {
+        return Response.json({ error: "relay_unavailable" }, { status: 503, headers: { "Retry-After": "5" } });
+      }
+      const authorityManaged = !node && isAuthorityManaged(env);
       const authority = authorityManaged
         ? await getAuthorityState(env, isCreateTransfer || reservationCancel !== null)
         : null;
@@ -815,7 +832,7 @@ export default {
         if (reservationCancel !== "1") {
           return Response.json({ error: "invalid_reservation_cancel" }, { status: 400 });
         }
-        if (authority?.auth_source !== "local") {
+        if (!node && authority?.auth_source !== "local") {
           return Response.json({ error: "reserved_transfers_unavailable" }, { status: 404 });
         }
       }
@@ -829,7 +846,7 @@ export default {
             { status: 503, headers: { "Retry-After": "5" } }
           );
         }
-        if (authority?.mode !== "relay" || authority.auth_source !== "local") {
+        if (!node && (authority?.mode !== "relay" || authority.auth_source !== "local")) {
           return Response.json({ error: "reserved_transfers_unavailable" }, { status: 404 });
         }
       }
@@ -838,12 +855,21 @@ export default {
       const authResult =
         authority && authority.auth_source === "local"
           ? await verifyLocalAccessKey(presentedKey, env)
-          : await verifyCloudAccessKey(presentedKey, env);
+          : await verifyCloudAccessKey(presentedKey, env, node ? {
+              node,
+              onVerified: (subject, keyHash) => {
+                if (!node.draining && ctx) ctx.waitUntil(leaseAccount(env, subject).warm(subject, keyHash).catch(() => undefined));
+              },
+            } : undefined);
       if (!authResult.allowed) {
         return Response.json(
           { error: authResult.error ?? "unauthorized" },
           { status: authResult.status || 401 }
         );
+      }
+      if ((node?.draining || authResult.nodeDraining) &&
+          (isCreateTransfer || (request.method === "PUT" && rawParts.length === 3 && rawParts[1] === "senders"))) {
+        return Response.json({ error: "relay_draining" }, { status: 503, headers: { "Retry-After": "5" } });
       }
       if ((isReservedCreate || reservationCancel !== null) && (!authResult.subject || !authResult.cloudKeyHash)) {
         return Response.json({ error: "forbidden" }, { status: 403 });
@@ -875,6 +901,8 @@ export default {
           forwardedHeaders.delete(headerName);
         }
       }
+
+      if (node) forwardedHeaders.set("X-Internal-Official-Node", "1");
 
       const cfCountry = (request as Request & { cf?: { country?: string } }).cf?.country?.toUpperCase();
       const preferredProfile: StorageProfile = cfCountry === "CN" && hasS3Profile(env, "cn") ? "cn" : "global";

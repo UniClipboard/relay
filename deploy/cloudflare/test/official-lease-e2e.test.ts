@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import { env, runInDurableObject } from "cloudflare:test";
+import { afterEach, expect, it, vi } from "vitest";
+import vector from "../../../vectors/hybrid-relay-v1.json";
+import {
+  base64UrlEncode, bytesToHex, concatBytes, deriveMailboxId, encodeSingleFrame, hexToBytes, ownerAuthPayload,
+  sha256, tokenHashHex, utf8Bytes,
+} from "../src/crypto";
+import worker from "../src/index";
+import { getNodeRegistry } from "../src/node-registration";
+import { nextUtcMonthStartMs, utcMonthStartMs } from "../src/quota-do";
+
+const ORIGIN = "https://region.relay.example";
+const CLOUD = "https://cloud.example";
+const MANAGEMENT = "test-management-key-for-official-lease";
+const NODE = "regional-test";
+const CREDENTIAL = "uc_rn_test_specific_credential_for_this_node";
+const SUBJECT = "lease-test-account";
+const ACCESS = "uc_dc_test-device-credential";
+const TOKEN = "test-sender-delivery-token";
+const CHUNK = hexToBytes(vector.transfer.ciphertexts_hex[0]);
+const BYTES = CHUNK.byteLength;
+
+afterEach(() => vi.restoreAllMocks());
+
+function envelope(bytes = BYTES) {
+  const now = Date.now();
+  return {
+    ...vector.transfer.envelope,
+    transfer_id: crypto.randomUUID().replaceAll("-", ""),
+    created_ms: now, expires_ms: now + 60_000,
+    total_chunks: 1, chunk_size: bytes, total_ciphertext_bytes: bytes,
+    chunk_hashes: [vector.transfer.envelope.chunk_hashes[0]],
+  };
+}
+
+it("provisions a regional node, pins ambiguous quota paths, and drains an existing mailbox", async () => {
+  const bindings = { ...env, RELAY_MANAGEMENT_KEY: MANAGEMENT };
+  await runInDurableObject(getNodeRegistry(env), (instance) => {
+    (instance as unknown as { env: Env }).env.RELAY_MANAGEMENT_KEY = MANAGEMENT;
+  });
+
+  const month = utcMonthStartMs(Date.now());
+  const keyHash = bytesToHex(await sha256(utf8Bytes(ACCESS)));
+  const recordedFallbacks = new Map<string, number>();
+  const acquired = new Set<string>();
+  const settlements: { lease_id: string; used_bytes: number; closed: boolean }[] = [];
+  const objects = new Map<string, Uint8Array>();
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(request.url);
+    expect(url.origin).toBe("https://mock-s3.example");
+    if (request.method === "PUT") {
+      const body = new Uint8Array(await request.arrayBuffer());
+      objects.set(url.pathname, body);
+      return new Response(null, { headers: { ETag: `"${bytesToHex(await sha256(body))}"` } });
+    }
+    if (request.method === "DELETE") {
+      objects.delete(url.pathname);
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 405 });
+  });
+  let fallbackCalls = 0;
+  let verifyCalls = 0;
+  let cloudOffline = false;
+  let loseFirstFallback = true;
+  let denyNewFallbacks = false;
+  const cloud: Pick<Fetcher, "fetch"> = { fetch: async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(request.url);
+    expect(url.origin).toBe(CLOUD);
+    expect(request.redirect).toBe("manual");
+    expect(request.headers.get("Authorization")).toBe(`Bearer ${CREDENTIAL}`);
+    expect(request.headers.get("X-Relay-Node-Id")).toBe(NODE);
+    if (cloudOffline) throw new Error("fixture Cloud offline");
+    const body = await request.json<Record<string, unknown>>();
+    if (url.pathname.endsWith("/keys/verify")) {
+      verifyCalls++;
+      expect(body.key_hash).toBe(keyHash);
+      return Response.json({ allowed: true, subject: SUBJECT, expires_at_ms: Date.now() + 60_000 });
+    }
+    expect(body.subject).toBe(SUBJECT);
+    if (url.pathname.endsWith("/leases/acquire")) {
+      expect(body.key_hash).toBe(keyHash);
+      const id = String(body.lease_id);
+      acquired.add(id);
+      return Response.json({
+        lease_id: id, subject: SUBJECT, month_start_ms: month,
+        expires_at_ms: Math.min(Date.now() + 60_000, nextUtcMonthStartMs(month)), granted_bytes: BYTES * 3,
+      });
+    }
+    if (url.pathname.endsWith("/leases/settle")) {
+      expect(acquired.has(String(body.lease_id))).toBe(true);
+      settlements.push({
+        lease_id: String(body.lease_id), used_bytes: Number(body.used_bytes), closed: body.closed === true,
+      });
+      return Response.json({ settled: true });
+    }
+    if (url.pathname.endsWith("/reservations/acquire")) {
+      fallbackCalls++;
+      if (denyNewFallbacks) return Response.json({ error: "monthly_quota_exceeded" }, {
+        status: 429, headers: { "Retry-After": "19" },
+      });
+      expect(body.key_hash).toBe(keyHash);
+      const id = String(body.reservation_id);
+      const previous = recordedFallbacks.get(id);
+      if (previous !== undefined) expect(body.bytes).toBe(previous);
+      else recordedFallbacks.set(id, Number(body.bytes));
+      if (loseFirstFallback) {
+        loseFirstFallback = false;
+        throw new Error("fixture lost the response after Cloud recorded the reservation");
+      }
+      return Response.json({ reserved: true, month_start_ms: month });
+    }
+    return new Response(null, { status: 404 });
+  } };
+  const cloudService = cloud as Fetcher;
+  const workerEnv: Env = { ...bindings, CLOUD_VERIFY_SERVICE: cloudService };
+  const account = env.LEASE_ACCOUNT_DO.get(env.LEASE_ACCOUNT_DO.idFromName(SUBJECT));
+  await runInDurableObject(account, (instance) => {
+    (instance as unknown as { env: Env }).env.CLOUD_VERIFY_SERVICE = cloudService;
+  });
+
+  const manage = (path: string, body: object, secret = MANAGEMENT) => worker.fetch(new Request(
+    `${ORIGIN}/_internal/registration${path}`, {
+      method: "POST", headers: { Authorization: `Bearer ${secret}` }, body: JSON.stringify(body),
+    }
+  ), workerEnv);
+  const registration = { node_id: NODE, cloud_url: CLOUD, node_credential: CREDENTIAL, origin: ORIGIN };
+  expect((await manage("", registration, "invalid")).status).toBe(401);
+  expect((await manage("", { ...registration, origin: "http://region.relay.example" })).status).toBe(400);
+  expect(await (await manage("", registration)).json()).toEqual({ registered: true });
+
+  const { publicKey, privateKey } = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]) as CryptoKeyPair;
+  const publicBytes = new Uint8Array(await crypto.subtle.exportKey("raw", publicKey) as ArrayBuffer);
+  const mailbox = await deriveMailboxId(ORIGIN, publicBytes);
+  const path = `/v1/relay/mailboxes/${mailbox}`;
+  const call = (route: string, method: string, headers: Record<string, string>, body?: string | Uint8Array) =>
+    worker.fetch(new Request(`${ORIGIN}${path}${route}`, {
+      method, headers: { "X-Unic-Relay-Key": ACCESS, ...headers }, body,
+    }), workerEnv);
+  const ownerCall = async (route: string, method: string) => {
+    const time = String(Math.floor(Date.now() / 1000));
+    const nonce = crypto.randomUUID();
+    const auth = ownerAuthPayload(ORIGIN, method, path + route, time, nonce, await sha256(new Uint8Array()))!;
+    const payload = concatBytes(utf8Bytes("unic/relay-auth/v1\0"), auth);
+    const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", privateKey, payload));
+    return call(route, method, {
+      "X-Unic-PubKey": base64UrlEncode(publicBytes), "X-Unic-Timestamp": time,
+      "X-Unic-Nonce": nonce, "X-Unic-Sig": base64UrlEncode(sig),
+    });
+  };
+  const senderRoute = `/senders/${await tokenHashHex(TOKEN)}`;
+  const senderHeaders = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" };
+  const create = (item: ReturnType<typeof envelope>, reserved = false) =>
+    call(reserved ? "/reserved-transfers" : "/transfers", "POST", senderHeaders, JSON.stringify(item));
+  const setState = (revision: number, draining: boolean) =>
+    manage("/state", { node_id: NODE, enabled: !draining, draining, revision });
+
+  expect((await ownerCall(senderRoute, "PUT")).status).toBe(503);
+  expect(await (await setState(1, false)).json()).toEqual({ updated: true });
+  const registeredSender = await ownerCall(senderRoute, "PUT");
+  expect({ status: registeredSender.status, body: await registeredSender.text(), verifyCalls })
+    .toEqual({ status: 204, body: "", verifyCalls: 1 });
+  const first = envelope();
+  const lost = await create(first);
+  expect(lost.status).toBe(503);
+  expect(lost.headers.get("Retry-After")).toBe("5");
+  expect((await create(first)).status).toBe(200);
+  expect(recordedFallbacks.size).toBe(1);
+  expect(fallbackCalls).toBe(2);
+
+  await vi.waitFor(() => expect(acquired.size).toBe(1), { timeout: 6000 });
+  cloudOffline = true;
+  const reserved = envelope();
+  const local = await create(reserved, true);
+  expect(local.status).toBe(200);
+  expect(await local.json()).toMatchObject({ relay_upload_fallback: true });
+  const cancelReserved = (id: string) => call(`/transfers/${id}`, "DELETE", {
+    ...senderHeaders, "X-Unic-Relay-Reservation-Cancel": "1",
+  });
+  const cancel = await cancelReserved(reserved.transfer_id);
+  expect(cancel.status).toBe(204);
+  expect(cancel.headers.get("X-Unic-Relay-Reservation-Cancel")).toBe("1");
+  expect((await create(reserved, true)).status).toBe(409);
+
+  const direct = await call("/transfers", "POST", {
+    ...senderHeaders, "Content-Type": "application/vnd.unic.relay-direct-v1",
+  }, encodeSingleFrame(envelope(), CHUNK));
+  expect(direct.status).toBe(200);
+  expect(await direct.json()).toMatchObject({ upload_mode: "direct" });
+  expect(objects.size).toBe(1);
+  expect((await create(envelope(BYTES * 4))).status).toBe(503);
+  expect(verifyCalls).toBe(1);
+
+  const held = envelope();
+  expect((await create(held, true)).status).toBe(200);
+  cloudOffline = false;
+  denyNewFallbacks = true;
+  const denied = await create(envelope(BYTES * 4));
+  expect(denied.status).toBe(429);
+  expect(denied.headers.get("Retry-After")).toBe("19");
+  expect((await create(envelope())).status).toBe(200);
+  const originalLease = [...acquired][0];
+  await vi.waitFor(() => {
+    expect(settlements).toEqual([{ lease_id: originalLease, used_bytes: BYTES * 2, closed: false }]);
+    expect(acquired.size).toBeGreaterThanOrEqual(2);
+  }, { timeout: 6000 });
+  expect((await cancelReserved(held.transfer_id)).status).toBe(204);
+  await vi.waitFor(() => expect(settlements).toContainEqual({
+    lease_id: originalLease, used_bytes: BYTES * 2, closed: true,
+  }), { timeout: 6000 });
+
+  expect(await (await setState(2, true)).json()).toEqual({ updated: true });
+  expect(await (await setState(1, false)).json()).toEqual({ updated: true });
+  expect((await create(envelope())).status).toBe(503);
+  expect((await ownerCall("/transfers", "GET")).status).toBe(200);
+  expect((await ownerCall(`/transfers/${first.transfer_id}/ack`, "POST")).status).toBe(204);
+}, 20_000);

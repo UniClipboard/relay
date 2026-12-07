@@ -11,6 +11,7 @@
 
 import { base64UrlDecode, base64UrlEncode, bytesToHex, sha256, timingSafeEqualBytes, utf8Bytes } from "./crypto";
 import { timeRelayStep } from "./latency";
+import type { OfficialRelayNode } from "./node-registration";
 
 export const ACCESS_KEY_HEADER = "X-Unic-Relay-Key";
 export const RESERVATION_CANCEL_HEADER = "X-Unic-Relay-Reservation-Cancel";
@@ -77,6 +78,7 @@ export interface AccessKeyResult {
   keyId?: string;
   maxTransferBytes?: number;
   cloudKeyHash?: string;
+  nodeDraining?: boolean;
 }
 
 interface CloudVerifyCacheEntry {
@@ -159,16 +161,24 @@ export async function verifyLocalAccessKey(
 export async function verifyCloudAccessKey(
   presented: string | null,
   env: AuthEnv,
-  options?: { nowMs?: number; fetchFn?: typeof fetch }
+  options?: {
+    nowMs?: number;
+    fetchFn?: typeof fetch;
+    node?: OfficialRelayNode;
+    onVerified?: (subject: string, keyHash: string) => void;
+  }
 ): Promise<AccessKeyResult> {
-  const verifyUrl = (env.CLOUD_VERIFY_URL ?? "").trim();
+  const node = options?.node;
+  const verifyUrl = node
+    ? new URL("/api/relay/v2/keys/verify", node.cloud_url).href
+    : (env.CLOUD_VERIFY_URL ?? "").trim();
   if (!verifyUrl) {
     const ok = await verifyAccessKey(presented, env.RELAY_ACCESS_KEY);
     return ok ? { allowed: true, status: 200 } : { allowed: false, status: 401, error: "unauthorized" };
   }
 
   // Fail closed whenever CLOUD_VERIFY_URL is configured without its Bearer secret.
-  const verifySecret = (env.CLOUD_VERIFY_SECRET ?? "").trim();
+  const verifySecret = node?.node_credential ?? (env.CLOUD_VERIFY_SECRET ?? "").trim();
   if (!verifySecret) {
     return { allowed: false, status: 503, error: "auth_unavailable" };
   }
@@ -178,12 +188,12 @@ export async function verifyCloudAccessKey(
   }
 
   // Optional static RELAY_ACCESS_KEY fast-path in constant time.
-  if (env.RELAY_ACCESS_KEY && (await verifyAccessKey(presented, env.RELAY_ACCESS_KEY))) {
+  if (!node && env.RELAY_ACCESS_KEY && (await verifyAccessKey(presented, env.RELAY_ACCESS_KEY))) {
     return { allowed: true, status: 200 };
   }
 
   const keyHash = bytesToHex(await sha256(utf8Bytes(presented)));
-  const cacheKey = `${verifyUrl}\0${keyHash}`;
+  const cacheKey = `${verifyUrl}\0${node?.node_id ?? ""}\0${node?.revision ?? ""}\0${keyHash}`;
   const nowMs = options?.nowMs ?? Date.now();
 
   const cached = getCachedCloudDecision(cacheKey, nowMs);
@@ -191,7 +201,8 @@ export async function verifyCloudAccessKey(
     return cached;
   }
 
-  const cacheTtlSec = parsePositiveInt(env.CLOUD_VERIFY_CACHE_TTL_SEC, DEFAULT_CLOUD_VERIFY_CACHE_TTL_SEC);
+  const configuredTtl = parsePositiveInt(env.CLOUD_VERIFY_CACHE_TTL_SEC, DEFAULT_CLOUD_VERIFY_CACHE_TTL_SEC);
+  const cacheTtlSec = node ? Math.min(configuredTtl, 300) : configuredTtl;
   const fetchFn = options?.fetchFn ?? cloudFetcher(env);
 
   const controller = new AbortController();
@@ -201,11 +212,8 @@ export async function verifyCloudAccessKey(
   try {
     resp = await timeRelayStep("cloud_verify", () => fetchFn(verifyUrl, {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${verifySecret}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
+      headers: cloudRelayHeaders(verifySecret, node?.node_id),
+      ...(node && { redirect: "manual" as const }),
       body: JSON.stringify({ key_hash: keyHash }),
       signal: controller.signal,
     }));
@@ -225,6 +233,8 @@ export async function verifyCloudAccessKey(
     key_id?: unknown;
     max_transfer_bytes?: unknown;
     reason?: unknown;
+    expires_at_ms?: unknown;
+    node_draining?: unknown;
   };
   try {
     parsed = (await resp.json()) as typeof parsed;
@@ -251,6 +261,12 @@ export async function verifyCloudAccessKey(
       ? Math.floor(parsed.max_transfer_bytes)
       : undefined;
 
+  if (node && !subject) return { allowed: false, status: 503, error: "auth_unavailable" };
+  const validUntil = typeof parsed.expires_at_ms === "number" && Number.isSafeInteger(parsed.expires_at_ms)
+    ? parsed.expires_at_ms
+    : Infinity;
+  if (node && validUntil <= nowMs) return { allowed: false, status: 401, error: "unauthorized" };
+
   const allowed: AccessKeyResult = {
     allowed: true,
     status: 200,
@@ -258,14 +274,37 @@ export async function verifyCloudAccessKey(
     keyId,
     maxTransferBytes,
     cloudKeyHash: keyHash,
+    ...(node && { nodeDraining: parsed.node_draining === true }),
   };
-  setCachedCloudDecision(cacheKey, allowed, nowMs + cacheTtlSec * 1000, nowMs);
+  setCachedCloudDecision(cacheKey, allowed, Math.min(nowMs + cacheTtlSec * 1000, validUntil), nowMs);
+  if (subject && !allowed.nodeDraining) options?.onVerified?.(subject, keyHash);
   return allowed;
 }
 
 export function cloudFetcher(env: AuthEnv): typeof fetch {
   const service = env.CLOUD_VERIFY_SERVICE;
   return service ? (input, init) => service.fetch(input, init) : fetch;
+}
+
+function cloudRelayHeaders(secret: string, nodeId?: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${secret}`,
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    ...(nodeId && { "X-Relay-Node-Id": nodeId }),
+  };
+}
+
+export function callOfficialCloud(
+  env: AuthEnv, node: OfficialRelayNode, path: string, body: object
+): Promise<Response> {
+  return cloudFetcher(env)(new URL(`/api/relay/v2/${path}`, node.cloud_url), {
+    method: "POST",
+    headers: cloudRelayHeaders(node.node_credential, node.node_id),
+    body: JSON.stringify(body),
+    redirect: "manual",
+    signal: AbortSignal.timeout(CLOUD_VERIFY_TIMEOUT_MS),
+  });
 }
 
 export type CloudReserveOutcome =

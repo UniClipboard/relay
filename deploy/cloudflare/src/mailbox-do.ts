@@ -32,6 +32,7 @@ import {
   VERSION,
 } from "./crypto";
 import { timeRelayStep } from "./latency";
+import { leaseAccount } from "./lease-do";
 import type { ReserveQuotaResult } from "./quota-do";
 import {
   hasS3Profile,
@@ -123,7 +124,18 @@ type ReservedTransfer = {
   terminal: number;
   next_attempt_ms: number | null;
   retry_delay_ms: number;
+  official: number;
 };
+
+function quotaFailure(result: ReserveQuotaResult): Response {
+  const headers = new Headers();
+  if (result.retry_after_sec) headers.set("Retry-After", String(result.retry_after_sec));
+  return Response.json({ error: result.error ?? "quota_unavailable" }, { status: result.status ?? 503, headers });
+}
+
+function allowsUploadFallback(request: Request): boolean {
+  return request.headers.get("X-Internal-Official-Node") === "1" || new URL(request.url).origin === OFFICIAL_RELAY_ORIGIN;
+}
 
 function isInlineChunkMeta(chunk: ChunkSizes[string] | undefined): chunk is InlineChunkMeta {
   return Boolean(chunk && typeof chunk !== "number" && "inline" in chunk && chunk.inline === true);
@@ -254,7 +266,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
         status TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL,
         expires_at_ms INTEGER NOT NULL DEFAULT 0,
-        payload_hash TEXT NOT NULL DEFAULT ''
+        payload_hash TEXT NOT NULL DEFAULT '',
+        official INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS inline_chunks (
         transfer_id TEXT PRIMARY KEY REFERENCES transfers_v2 (transfer_id) ON DELETE CASCADE,
@@ -274,7 +287,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
         committed_bytes INTEGER,
         terminal INTEGER NOT NULL DEFAULT 0,
         next_attempt_ms INTEGER,
-        retry_delay_ms INTEGER NOT NULL DEFAULT ${RESERVED_QUOTA_RETRY_MS}
+        retry_delay_ms INTEGER NOT NULL DEFAULT ${RESERVED_QUOTA_RETRY_MS},
+        official INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS reserved_cancellations (
         sender_hash TEXT NOT NULL,
@@ -316,6 +330,13 @@ export class MailboxDurableObject extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         "ALTER TABLE transfer_reservations ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''"
       );
+    }
+    if (!resCols.some((c) => c.name === "official")) {
+      this.ctx.storage.sql.exec("ALTER TABLE transfer_reservations ADD COLUMN official INTEGER NOT NULL DEFAULT 0");
+    }
+    const reservedCols = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(reserved_transfers)").toArray();
+    if (!reservedCols.some((c) => c.name === "official")) {
+      this.ctx.storage.sql.exec("ALTER TABLE reserved_transfers ADD COLUMN official INTEGER NOT NULL DEFAULT 0");
     }
     this.ctx.storage.sql.exec(
       "CREATE INDEX IF NOT EXISTS transfer_reservation_expiry ON transfer_reservations (expires_at_ms)"
@@ -649,7 +670,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
     try {
       // Arm recovery before crossing the Durable Object boundary.
       await this.scheduleNextAlarm();
-      const done = await ns?.get(ns.idFromName(reserved.subject)).finishReservedQuota({
+      const account = reserved.official
+        ? leaseAccount(this.env, reserved.subject)
+        : ns?.get(ns.idFromName(reserved.subject));
+      const done = await account?.finishReservedQuota({
         reservation_id: reserved.reservation_id,
         subject: reserved.subject,
         bytes: reserved.bytes,
@@ -1044,7 +1068,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     }
 
     if (parts.length === 6 && parts[1] === "transfers" && parts[3] === "chunks" && parts[5] === "upload" &&
-        url.origin === OFFICIAL_RELAY_ORIGIN) {
+        allowsUploadFallback(request)) {
       if (request.method !== "PUT") return jsonErr(405, "method_not_allowed");
       if (!validTransferId(parts[2])) return jsonErr(400, "invalid_transfer_id");
       const idx = parseChunkIndex(parts[4]);
@@ -1388,7 +1412,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
             max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
             upload_mode: "presigned",
             upload_urls: [{ index: 0, ...signed }],
-            ...(new URL(request.url).origin === OFFICIAL_RELAY_ORIGIN && { relay_upload_fallback: true }),
+            ...(allowsUploadFallback(request) && { relay_upload_fallback: true }),
           });
         }
 
@@ -1398,6 +1422,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         const authorityEpochHeader = request.headers.get("X-Internal-Authority-Epoch")?.trim() || null;
         const cloudKeyHash = request.headers.get("X-Internal-Cloud-Key-Hash")?.trim() || null;
         const isLocalRelayMode = authorityEpochHeader !== null;
+        const useOfficialLease = request.headers.get("X-Internal-Official-Node") === "1";
         const isManagedTransfer = Boolean(cloudSubject || cloudKeyHash);
         let appliedMonthStart: number | null = null;
 
@@ -1428,15 +1453,17 @@ export class MailboxDurableObject extends DurableObject<Env> {
             bytes: number;
             status: string;
             payload_hash: string;
+            official: number;
           };
           const existingRes = this.ctx.storage.sql
             .exec<TransferReservationRow>(
-              "SELECT reservation_id, subject, key_hash, bytes, status, payload_hash FROM transfer_reservations WHERE transfer_id = ?",
+              "SELECT reservation_id, subject, key_hash, bytes, status, payload_hash, official FROM transfer_reservations WHERE transfer_id = ?",
               env.transfer_id
             )
             .toArray()[0];
 
           let reservationId: string;
+          const officialQuota = existingRes ? existingRes.official === 1 : useOfficialLease;
           if (existingRes) {
             if (existingRes.status !== "reserving") {
               return jsonErr(409, "already_exists");
@@ -1479,8 +1506,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
             // Unconfirmed intent leaves month_start_ms = 0; only the authoritative debiting ledger sets billing month.
             this.ctx.storage.sql.exec(
               `INSERT INTO transfer_reservations (
-                transfer_id, reservation_id, subject, key_hash, month_start_ms, bytes, status, created_at_ms, expires_at_ms, payload_hash
-              ) VALUES (?, ?, ?, ?, 0, ?, 'reserving', ?, ?, ?)`,
+                transfer_id, reservation_id, subject, key_hash, month_start_ms, bytes, status, created_at_ms, expires_at_ms, payload_hash, official
+              ) VALUES (?, ?, ?, ?, 0, ?, 'reserving', ?, ?, ?, ?)`,
               env.transfer_id,
               reservationId,
               persistedSubject,
@@ -1488,11 +1515,28 @@ export class MailboxDurableObject extends DurableObject<Env> {
               env.total_ciphertext_bytes,
               signingAtMs,
               validated.expiresAtMs,
-              payloadHash
+              payloadHash,
+              Number(officialQuota)
             );
           }
 
-          if (isLocalRelayMode && cloudSubject) {
+          if (officialQuota) {
+            if (!useOfficialLease || !cloudSubject || !cloudKeyHash) return jsonErr(503, "quota_unavailable");
+            let result: ReserveQuotaResult;
+            try {
+              result = await leaseAccount(this.env, cloudSubject).reserve({
+                reservation_id: reservationId, subject: cloudSubject, key_hash: cloudKeyHash,
+                bytes: env.total_ciphertext_bytes, expires_at_ms: validated.expiresAtMs,
+              });
+            } catch {
+              result = { reserved: false, status: 503, error: "quota_unavailable", retry_after_sec: 5 };
+            }
+            if (!result.reserved || result.month_start_ms === undefined) {
+              await this.scheduleNextAlarm();
+              return quotaFailure(result);
+            }
+            appliedMonthStart = result.month_start_ms;
+          } else if (isLocalRelayMode && cloudSubject) {
             let reserveRes;
             try {
               const accountStub = this.env.ACCOUNT_DO!.get(this.env.ACCOUNT_DO!.idFromName(cloudSubject));
@@ -1862,7 +1906,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
           max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
           upload_mode: "presigned",
           upload_urls: uploadUrls,
-          ...(new URL(request.url).origin === OFFICIAL_RELAY_ORIGIN && { relay_upload_fallback: true }),
+          ...(allowsUploadFallback(request) && { relay_upload_fallback: true }),
         });
       });
 
@@ -1953,7 +1997,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
           max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
           upload_mode: "presigned",
           upload_urls: [{ index: 0, ...signed }],
-          ...(new URL(request.url).origin === OFFICIAL_RELAY_ORIGIN && { relay_upload_fallback: true }),
+          ...(allowsUploadFallback(request) && { relay_upload_fallback: true }),
         });
       }
 
@@ -2052,7 +2096,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const epochHeader = request.headers.get("X-Internal-Authority-Epoch");
     const authorityEpoch = Number(epochHeader);
     const ns = this.env.ACCOUNT_DO;
-    if (!ns || !subject || epochHeader === null || !Number.isSafeInteger(authorityEpoch) || authorityEpoch < 0) {
+    const useOfficialLease = request.headers.get("X-Internal-Official-Node") === "1";
+    const keyHash = request.headers.get("X-Internal-Cloud-Key-Hash");
+    if (!subject || (useOfficialLease && !keyHash) ||
+        (!useOfficialLease && (!ns || epochHeader === null || !Number.isSafeInteger(authorityEpoch) || authorityEpoch < 0))) {
       return jsonErr(503, "quota_unavailable");
     }
 
@@ -2076,10 +2123,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
       if (this.activeTransferCount() >= this.maxTransfers) return jsonErr(429, "mailbox_full");
       reserved = this.ctx.storage.sql.exec<ReservedTransfer>(
         `INSERT INTO reserved_transfers (
-          transfer_id, reservation_id, subject, sender_hash, payload_hash, bytes, expires_at_ms, retain_until_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+          transfer_id, reservation_id, subject, sender_hash, payload_hash, bytes, expires_at_ms, retain_until_ms, official
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
         id, crypto.randomUUID(), subject, sender.token_hash, payloadHash, envelope.total_ciphertext_bytes,
-        envelope.expires_ms, nowMs + this.maxTtlMs
+        envelope.expires_ms, nowMs + this.maxTtlMs, Number(useOfficialLease)
       ).one();
     }
 
@@ -2095,26 +2142,27 @@ export class MailboxDurableObject extends DurableObject<Env> {
       await this.scheduleNextAlarm();
       let result: ReserveQuotaResult;
       try {
-        result = await ns.get(ns.idFromName(subject)).reserveQuota({
-          reservation_id: reserved.reservation_id,
-          subject,
-          bytes: reserved.bytes,
-          authority_epoch: authorityEpoch,
-          expires_at_ms: reserved.expires_at_ms,
-          releasable: true,
-        });
+        const debit = {
+          reservation_id: reserved.reservation_id, subject, bytes: reserved.bytes,
+          expires_at_ms: reserved.expires_at_ms, releasable: true as const,
+        };
+        if (reserved.official && useOfficialLease && keyHash) {
+          result = await leaseAccount(this.env, subject).reserve({ ...debit, key_hash: keyHash });
+        } else if (!reserved.official && !useOfficialLease && ns) {
+          result = await ns.get(ns.idFromName(subject)).reserveQuota({ ...debit, authority_epoch: authorityEpoch });
+        } else {
+          return jsonErr(503, "quota_unavailable");
+        }
       } catch {
         return jsonErr(503, "quota_unavailable");
       }
       if (!result.reserved || result.month_start_ms === undefined) {
         // A definite budget rejection leaves no hold. Keep intents with uncertain outcomes.
-        if (result.status === 429 || result.status === 400 || (newIntent && result.status === 503)) {
+        if (!reserved.official && (result.status === 429 || result.status === 400 || (newIntent && result.status === 503))) {
           this.ctx.storage.sql.exec("DELETE FROM reserved_transfers WHERE transfer_id = ?", id);
           await this.scheduleNextAlarm();
         }
-        const headers = new Headers();
-        if (result.retry_after_sec) headers.set("Retry-After", String(result.retry_after_sec));
-        return Response.json({ error: result.error ?? "quota_unavailable" }, { status: result.status ?? 503, headers });
+        return quotaFailure(result);
       }
       reserved.month_start_ms = result.month_start_ms;
     }
@@ -2164,7 +2212,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
       upload_mode: "presigned",
       upload_urls: [{ index: 0, ...signed }],
-      ...(new URL(request.url).origin === OFFICIAL_RELAY_ORIGIN && { relay_upload_fallback: true }),
+      ...(allowsUploadFallback(request) && { relay_upload_fallback: true }),
     });
   }
 
