@@ -365,9 +365,10 @@ export class S3Client {
       "x-amz-date": amzDate,
       ...extraHeaders,
     };
-    const headerNames = Object.keys(headers).sort();
-    const canonicalHeaders = `host:${host}\n` + headerNames.map((name) => `${name}:${headers[name]}\n`).join("");
-    const signedHeaders = ["host", ...headerNames].join(";");
+    const headersToSign: Record<string, string> = { host, ...headers };
+    const headerNames = Object.keys(headersToSign).sort();
+    const canonicalHeaders = headerNames.map((name) => `${name}:${headersToSign[name]}\n`).join("");
+    const signedHeaders = headerNames.join(";");
     const canonicalRequest = [
       method,
       canonicalUri,

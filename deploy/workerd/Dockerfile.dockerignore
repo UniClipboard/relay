@@ -1,0 +1,8 @@
+**
+!cloudflare/
+!cloudflare/package.json
+!cloudflare/package-lock.json
+!cloudflare/src/
+!cloudflare/src/*.ts
+!workerd/
+!workerd/relay.capnp

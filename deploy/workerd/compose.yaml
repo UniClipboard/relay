@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: unic-relay-cn
+services:
+  relay:
+    image: ${RELAY_CN_IMAGE:-unic-relay-cn-workerd:local}
+    restart: unless-stopped
+    env_file: relay.env
+    environment:
+      RELAY_ORIGIN: ${RELAY_CN_ORIGIN:-https://relay.unic.z2blog.com}
+    volumes:
+      - type: bind
+        source: ./state/workerd
+        target: /var/lib/unic-relay
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:${RELAY_CN_PORT:-8348}:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

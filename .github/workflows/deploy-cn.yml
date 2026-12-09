@@ -1,0 +1,86 @@
+name: Publish and Deploy China Relay
+
+on:
+  workflow_call:
+
+jobs:
+  publish:
+    name: Build, test and publish China Relay
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/uniclipboard/relay-cn-workerd
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the standalone image for sha
+        run: |
+          docker build --platform linux/amd64 -f deploy/workerd/Dockerfile \
+            --build-arg SOURCE_REVISION="$GITHUB_SHA" -t "$IMAGE:sha-$GITHUB_SHA" deploy
+      - name: Test the Compose deployment and SQLite persistence
+        run: |
+          python3 deploy/workerd/smoke.py "$IMAGE:sha-$GITHUB_SHA" > "$RUNNER_TEMP/relay-cn-smoke.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-cn-smoke
+          path: ${{ runner.temp }}/relay-cn-smoke.json
+          if-no-files-found: error
+      - name: Publish the tested image
+        id: publish
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          tag="$IMAGE:sha-$GITHUB_SHA"
+          docker push "$tag"
+          digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" |
+            awk -F@ -v image="$IMAGE" '$1 == image {print $2}')
+          [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Deploy China Relay to sha
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELAY_CN_DEPLOY_ENABLED == 'true'
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {}
+    environment:
+      name: production-cn
+      url: https://relay.unic.z2blog.com
+    concurrency:
+      group: relay-workerd-production-cn
+      queue: max
+    steps:
+      - name: Request deployment of the published digest
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          SSH_HOST: ${{ vars.RELAY_CN_SSH_HOST }}
+          SSH_PORT: ${{ vars.RELAY_CN_SSH_PORT || '22' }}
+          SSH_KEY: ${{ secrets.RELAY_CN_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.RELAY_CN_SSH_KNOWN_HOSTS }}
+        run: |
+          : "${SSH_HOST:?Set RELAY_CN_SSH_HOST in production-cn}"
+          : "${SSH_KEY:?Set RELAY_CN_SSH_KEY in production-cn}"
+          : "${SSH_KNOWN_HOSTS:?Set RELAY_CN_SSH_KNOWN_HOSTS in production-cn}"
+          [[ $SSH_HOST =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && $SSH_PORT =~ ^[0-9]{1,5}$ ]]
+          [[ $GITHUB_SHA =~ ^[a-f0-9]{40}$ && $DIGEST =~ ^sha256:[a-f0-9]{64}$ ]]
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          unset SSH_KEY SSH_KNOWN_HOSTS
+          printf '%s %s\n' "$GITHUB_SHA" "$DIGEST" |
+            ssh -T -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$ssh_dir/known_hosts" \
+              -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+              -i "$ssh_dir/key" -p "$SSH_PORT" -- "relay-cn-deploy@$SSH_HOST"
