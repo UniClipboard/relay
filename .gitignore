@@ -20,3 +20,7 @@ deploy/cloudflare/worker-configuration.d.ts
 .DS_Store
 .idea/
 .vscode/
+
+# Standalone Relay state and local credentials
+relay.env
+/deploy/workerd/state/

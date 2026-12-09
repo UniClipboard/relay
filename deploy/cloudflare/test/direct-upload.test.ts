@@ -231,6 +231,10 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
       const payload = new Uint8Array(1024 * 1024);
       for (let i = 0; i < payload.length; i += 4096) payload[i] = (i >>> 12) & 0xff;
       const envelope = await makeDirectEnvelope(payload);
+      failNextS3Put = async (request) => {
+        const signedHeaders = /SignedHeaders=([^,]+)/.exec(request.headers.get("Authorization") ?? "")?.[1];
+        expect(signedHeaders).toBe("content-length;host;x-amz-content-sha256;x-amz-date");
+      };
 
       const createRes = await fx.call(`${fx.mbPath}/transfers`, {
         method: "POST",

@@ -49,6 +49,15 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+  china-relay:
+    name: Standalone China Relay
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: cloudflare-worker
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/deploy-cn.yml
+
   deploy-production:
     name: Deploy production Cloudflare Worker
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

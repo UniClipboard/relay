@@ -82,6 +82,14 @@ See [deploy/cloudflare/README.md](deploy/cloudflare/README.md) for Wrangler conf
 
 ---
 
+## Option 3: Standalone Official HTTP Relay (Workerd + Tencent COS)
+
+Run the official regional Relay as a single Compose service with local SQLite
+Durable Objects. See the [standalone deployment guide](deploy/workerd/README.md)
+for the image, reverse proxy, and managed China node deployment.
+
+---
+
 ## Tencent Cloud Serverless Evaluation
 
 Tencent Cloud serverless platforms (**EdgeOne Pages Functions**, **SCF**, **CloudBase Run**) lack a native Durable Objects equivalent for stateful per-mailbox coordination + long-lived SSE fan-out, so one-click Tencent Cloud serverless deployment is intentionally not supported. However, **Tencent Cloud COS** is a first-class direct storage target for both Go `hyper-relay` (on CVM/Lighthouse/TKE) and Cloudflare Workers! See [docs/tencent-cloud-evaluation.md](docs/tencent-cloud-evaluation.md).
