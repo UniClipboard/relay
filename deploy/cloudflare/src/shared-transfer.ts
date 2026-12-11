@@ -4,6 +4,7 @@ import { base64UrlDecode, type Envelope, validMailboxId } from "./crypto";
 
 export const SHARED_ENVELOPE_VERSION = 2;
 export const SHARED_VERSION_HEADER = "X-Unic-Relay-Shared-Version";
+export const SHARED_CANCEL_HEADER = "X-Unic-Relay-Shared-Cancel";
 export const MAX_SHARED_RECIPIENTS = 8;
 
 export function sharedObjectScope(mailboxId: string): string {
@@ -26,12 +27,21 @@ export type SharedBatchRow = {
   published: number;
 };
 
+export type SharedRejection =
+  | "forbidden"
+  | "payload_too_large"
+  | "mailbox_full"
+  | "already_exists"
+  | "expired"
+  | "excluded";
+
 export type SharedDeliveryRow = {
   mailbox_id: string;
   recipient_id: string;
   token_hash: string;
   envelope_json: string;
   outcome: number;
+  rejection_reason: SharedRejection | null;
   released: number;
 };
 

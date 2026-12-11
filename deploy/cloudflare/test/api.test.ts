@@ -22,7 +22,7 @@ import {
   tokenHashHex,
   utf8Bytes,
 } from "../src/crypto";
-import worker from "../src/index";
+import worker, { MailboxDurableObject } from "../src/index";
 import { configuredStorageProfiles, loadS3ConfigForProfile, S3Client } from "../src/s3";
 import { acceptTestWebSocket } from "./ws-helper";
 
@@ -248,14 +248,29 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
   }
 
 
-  it.each(["all", "partial", "expiry", "notifications", "revoked anchor"])("shares one charged object across mailboxes (%s)", async (scenario) => {
+  it.each([
+    "all", "partial", "expiry", "notifications", "revoked anchor",
+    "create recovery", "storage unavailable", "publish recovery", "release recovery",
+  ])("shares one charged object across mailboxes (%s)", async (scenario) => {
     const excludeTargets = scenario === "partial";
+    const recoverPublish = scenario === "publish recovery";
     const cloudEnv = { ...env, CLOUD_VERIFY_URL: MOCK_CLOUD_VERIFY_URL, CLOUD_VERIFY_SECRET: "test-cloud-secret" };
+    const ciphertext = hexToBytes(vector.transfer.ciphertexts_hex[0]);
     const reservations: number[] = [];
+    const quotaAttempts: string[] = [];
+    const charged = new Set<string>();
+    let quotaMode = "allowed";
     cloudHandler = async (req) => {
-      const body = await req.json<{ reservation?: { bytes: number } }>();
-      if (!body.reservation) return Response.json({ allowed: true });
-      reservations.push(body.reservation.bytes);
+      const body = await req.json<{ reservation?: { id: string; bytes: number } }>();
+      if (!body.reservation) return Response.json({ allowed: true, max_transfer_bytes: ciphertext.length });
+      const { id, bytes } = body.reservation;
+      quotaAttempts.push(id);
+      if (quotaMode === "denied") return Response.json({ error: "monthly_quota_exceeded" }, { status: 429 });
+      if (!charged.has(id)) {
+        charged.add(id);
+        reservations.push(bytes);
+      }
+      if (quotaMode === "lost") throw new Error("fixture lost the result after charging");
       return Response.json({ reserved: true });
     };
     const accessKey = "uc_live_test_shared_key";
@@ -300,7 +315,6 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     expect((await call("/healthz", "GET")).headers.get("X-Unic-Relay-Shared-Version")).toBe("1");
     const id = crypto.randomUUID().replaceAll("-", "");
     const now = Date.now();
-    const ciphertext = hexToBytes(vector.transfer.ciphertexts_hex[0]);
     const deliveries = targets.map((target) => ({
       mailbox_id: target.mailboxId,
       delivery_token: target.token,
@@ -327,8 +341,57 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       expect((await create(unauthorized)).status).toBe(403);
     }
     expect(reservations).toEqual([]);
+    const creationState = () => runInDurableObject(stub, (_, state) => ({
+      manifests: state.storage.sql.exec("SELECT transfer_id FROM shared_batches WHERE transfer_id = ?", id).toArray(),
+      reservation: state.storage.sql.exec("SELECT reservation_id FROM transfer_reservations WHERE transfer_id = ?", id)
+        .toArray()[0]?.reservation_id,
+    }));
+    if (scenario === "storage unavailable") {
+      const keys = await runInDurableObject(stub, (instance) => {
+        const bindings = Reflect.get(instance, "env") as Env;
+        const saved = [bindings.S3_SECRET_ACCESS_KEY, bindings.S3_CN_SECRET_ACCESS_KEY];
+        delete bindings.S3_SECRET_ACCESS_KEY;
+        delete bindings.S3_CN_SECRET_ACCESS_KEY;
+        return saved;
+      });
+      try {
+        const result = await create();
+        expect(result.status).toBe(503);
+        expect(await result.json()).toEqual({ error: "s3_not_configured" });
+        expect(await creationState()).toEqual({ manifests: [], reservation: undefined });
+        expect(quotaAttempts).toEqual([]);
+      } finally {
+        await runInDurableObject(stub, (instance) => {
+          const bindings = Reflect.get(instance, "env") as Env;
+          [bindings.S3_SECRET_ACCESS_KEY, bindings.S3_CN_SECRET_ACCESS_KEY] = keys;
+        });
+      }
+    }
+    if (scenario === "create recovery") {
+      quotaMode = "denied";
+      expect((await create()).status).toBe(429);
+      expect(await creationState()).toEqual({ manifests: [], reservation: undefined });
+      expect(reservations).toEqual([]);
+
+      quotaMode = "lost";
+      expect((await create()).status).toBe(503);
+      const uncertain = await creationState();
+      expect(uncertain).toEqual({ manifests: [{ transfer_id: id }], reservation: quotaAttempts[1] });
+      const conflict = structuredClone(deliveries);
+      conflict[1].envelope.sig = base64UrlEncode(new Uint8Array(64));
+      expect((await create(conflict)).status).toBe(409);
+      quotaMode = "denied";
+      expect((await create()).status).toBe(429);
+      expect(await creationState()).toEqual(uncertain);
+      quotaMode = "allowed";
+    }
     const created = await create();
     expect(created.status).toBe(200);
+    if (scenario === "create recovery") {
+      expect(quotaAttempts).toHaveLength(4);
+      expect(new Set(quotaAttempts.slice(1)).size).toBe(1);
+      expect(quotaAttempts[0]).not.toBe(quotaAttempts[1]);
+    }
     const grant = await created.json<{ upload_urls: { url: string }[] }>();
     expect(grant.upload_urls).toHaveLength(1);
     expect((await create()).status).toBe(200);
@@ -345,14 +408,88 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     }
 
     const exclusion = excludeTargets ? [third.recipientId] : [];
-    const pending = excludeTargets ? [anchor, second] : scenario === "revoked anchor" ? targets.slice(1) : targets;
-    if (excludeTargets) expect((await fourth.ownerCall("DELETE", fourth.senderPath)).status).toBe(204);
+    const pending = excludeTargets || recoverPublish ? [anchor, second] :
+      scenario === "revoked anchor" ? targets.slice(1) : targets;
+    const rejected: Record<string, string> = {};
+    if (excludeTargets || recoverPublish) {
+      expect((await fourth.ownerCall("DELETE", fourth.senderPath)).status).toBe(204);
+      rejected[third.recipientId] = "excluded";
+      rejected[fourth.recipientId] = "forbidden";
+    }
+    if (scenario === "revoked anchor") rejected[anchor.recipientId] = "forbidden";
     const expected = pending.map((target) => target.recipientId).sort();
     const publishAndCheck = async () => {
       const published = await publish(exclusion);
       expect(published.status).toBe(200);
-      expect((await published.json<{ delivered: string[] }>()).delivered.sort()).toEqual(expected);
+      const result = await published.json<{ delivered: string[]; rejected: Record<string, string> }>();
+      expect(result.delivered.sort()).toEqual(expected);
+      expect(result.rejected).toEqual(rejected);
     };
+    const transferPath = `/transfers/${id}`;
+    if (recoverPublish) {
+      const secondStub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(second.mailboxId));
+      const original = MailboxDurableObject.prototype.publishSharedReceipt;
+      const failed = new Set<string>();
+      vi.spyOn(MailboxDurableObject.prototype, "publishSharedReceipt").mockImplementation(async function (
+        this: MailboxDurableObject, ...args
+      ) {
+        const mailboxId = args[0];
+        if (mailboxId === second.mailboxId && !failed.has(mailboxId)) {
+          failed.add(mailboxId);
+          expect(args.at(-1)).toBe(ciphertext.length);
+          expect(await original.apply(this, args)).toBe("accepted");
+          const state = Reflect.get(this, "ctx") as DurableObjectState;
+          await state.storage.deleteAlarm();
+          throw new Error("fixture lost the reply after publishing the receipt");
+        }
+        if (mailboxId === third.mailboxId && !failed.has(mailboxId)) {
+          failed.add(mailboxId);
+          throw new Error("fixture target temporarily unavailable before receipt");
+        }
+        return original.apply(this, args);
+      });
+      const interrupted = await publish(exclusion);
+      expect(interrupted.status).toBe(503);
+      expect(await interrupted.json()).toEqual({
+        delivered: [anchor.recipientId],
+        rejected: { [fourth.recipientId]: "forbidden" },
+        error: "shared_publish_pending",
+      });
+      expect(await runInDurableObject(stub, (_, state) => state.storage.getAlarm())).not.toBeNull();
+      expect(await runInDurableObject(secondStub, (_, state) => state.storage.getAlarm())).toBeNull();
+      const targetPath = third.mailboxPath + transferPath;
+      const auth = { Authorization: `Bearer ${third.token}` };
+      const cancelHeader = "X-Unic-Relay-Shared-Cancel";
+      const thirdStub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(third.mailboxId));
+      const senderHash = await tokenHashHex(third.token);
+      await runInDurableObject(thirdStub, (_, state) => {
+        for (let index = 0; index < 128; index++) {
+          state.storage.sql.exec(
+            "INSERT INTO shared_cancellations VALUES (?, ?, ?)",
+            senderHash, index.toString(16).padStart(16, "0"), Date.now() + 30_000
+          );
+        }
+      });
+      const legacy = await call(targetPath, "DELETE", auth);
+      expect(legacy.status).toBe(204);
+      expect(legacy.headers.get(cancelHeader)).toBeNull();
+      const withdraw = () => call(targetPath, "DELETE", { ...auth, [cancelHeader]: "1" });
+      const saturated = await withdraw();
+      expect(saturated.status).toBe(503);
+      expect(await saturated.json()).toEqual({ error: "shared_cancel_limit" });
+      await runInDurableObject(thirdStub, (_, state) => state.storage.sql.exec("DELETE FROM shared_cancellations"));
+      const withdrawal = await withdraw();
+      expect(withdrawal.status).toBe(204);
+      expect(withdrawal.headers.get(cancelHeader)).toBe("1");
+      await runInDurableObject(stub, (_, state) => {
+        state.storage.sql.exec("UPDATE shared_publish_jobs SET next_attempt_ms = ? WHERE transfer_id = ?", Date.now(), id);
+      });
+      expect(await runDurableObjectAlarm(stub)).toBe(true);
+      expect(await runInDurableObject(secondStub, (_, state) => state.storage.getAlarm())).not.toBeNull();
+      expect(await runInDurableObject(secondStub, (_, state) =>
+        state.storage.sql.exec("SELECT transfer_id FROM shared_receipts").toArray()
+      )).toEqual([{ transfer_id: id }]);
+    }
     if (scenario === "notifications") {
       const wsOptions = { Upgrade: "websocket" };
       const subscriber = acceptTestWebSocket(await anchor.ownerCall("GET", "/events?notification_ack=1", wsOptions));
@@ -395,7 +532,6 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     }
     expect((await publish([anchor.recipientId])).status).toBe(409);
 
-    const transferPath = `/transfers/${id}`;
     let snapshotPath = "";
     for (const target of targets) {
       const listed = await target.ownerCall("GET", "/transfers");
@@ -415,12 +551,47 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
       expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(ciphertext);
     }
 
+    const releaseAttempts = new Map<string, number>();
+    const interruptedReleases = targets.slice(0, 3);
+    if (scenario === "release recovery") {
+      const original = MailboxDurableObject.prototype.releaseSharedReceipt;
+      vi.spyOn(MailboxDurableObject.prototype, "releaseSharedReceipt").mockImplementation(async function (
+        this: MailboxDurableObject, ...args
+      ) {
+        const mailboxId = args[1];
+        const attempts = (releaseAttempts.get(mailboxId) ?? 0) + 1;
+        releaseAttempts.set(mailboxId, attempts);
+        if (attempts === 1 && interruptedReleases.some((target) => target.mailboxId === mailboxId)) {
+          throw new Error("fixture reference release RPC failed");
+        }
+        return original.apply(this, args);
+      });
+    }
     expect((await pending[0].ownerCall("POST", `${transferPath}/ack`)).status).toBe(204);
     expect((await pending[1].ownerCall("GET", `${transferPath}/chunks/0`)).status).toBe(200);
     expect(mockGlobalObjects.size).toBe(1);
     const discard = scenario === "expiry" ? pending.slice(1, -1) : pending.slice(1);
     for (const target of discard) {
-      expect((await target.ownerCall("DELETE", transferPath)).status).toBe(204);
+      const path = scenario === "release recovery" && target === third ? third.senderPath : transferPath;
+      expect((await target.ownerCall("DELETE", path)).status).toBe(204);
+    }
+    if (scenario === "release recovery") {
+      for (const target of interruptedReleases) {
+        const mailbox = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(target.mailboxId));
+        await expect.poll(() => releaseAttempts.get(target.mailboxId)).toBe(1);
+        const job = await runInDurableObject(mailbox, (_, state) =>
+          state.storage.sql.exec("SELECT next_attempt_ms FROM shared_release_jobs WHERE transfer_id = ?", id).one()
+        );
+        expect(job.next_attempt_ms).not.toBeNull();
+        // Authorization is already terminal, even while the outbound reference release retries.
+        expect((await target.ownerCall("GET", `${transferPath}/chunks/0`)).status).toBe(404);
+        expect(mockGlobalObjects.size).toBe(1);
+        await runInDurableObject(mailbox, (_, state) => {
+          state.storage.sql.exec("UPDATE shared_release_jobs SET next_attempt_ms = ? WHERE transfer_id = ?", Date.now(), id);
+        });
+        expect(await runDurableObjectAlarm(mailbox)).toBe(true);
+        await expect.poll(() => releaseAttempts.get(target.mailboxId)).toBe(2);
+      }
     }
     if (scenario === "expiry") {
       const last = pending.at(-1)!;
