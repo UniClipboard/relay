@@ -219,15 +219,31 @@ recipient independently after all chunks are committed. Publish can exclude
 recipients whose local send authorization changed while the upload was in
 flight. If the anchor token has been revoked, other authorized recipients
 can still receive the upload. An identical create or publish retry uses the
-same batch, charge, and receipt state.
+same batch, charge, and receipt state. A definite rejection before any charge
+clears its create intent. An uncertain outcome retains its reservation ID
+through expiry.
+
+Publish persists its exclusions and verified account limit before contacting
+recipient mailboxes. A transient mailbox failure returns HTTP 503 with
+`shared_publish_pending`, plus the current `delivered` recipient IDs and
+`rejected` reasons. The Worker retries missing outcomes by alarm until the
+original expiry, even after the sender disconnects. Rejection reasons are
+`forbidden`, `payload_too_large`, `mailbox_full`, `already_exists`,
+`expired`, or `excluded`. A sender can discard its pending shared delivery
+using authenticated DELETE on the recipient's existing transfer endpoint
+with `X-Unic-Relay-Shared-Cancel: 1`. A durable discard is matched to the sender
+token hash and transfer ID, and a successful 204 echoes the header. If the
+storage cap prevents recording a discard, the Worker returns 503
+`shared_cancel_limit`.
 
 Recipients list, download, and acknowledge their own entries through the
 existing mailbox endpoints. Notification-capable WebSocket subscriptions use
 the normal notification retry and acknowledgment protocol. All authorized
 recipients read the same immutable ciphertext objects. A transfer
 acknowledgment, discard, or token revocation removes only that recipient's
-entry. The shared payload is removed once all admitted
-entries have ended, or when it expires. Each download still transfers a
+entry. The Worker records each reference release and retries it until confirmed
+or until the original transfer expiry. The shared payload is removed once all
+admitted entries have ended, or when it expires. Each download still transfers a
 separate copy over the network. Clients and Relays without the shared capability
 use the existing per-recipient protocol.
 
