@@ -14,6 +14,7 @@ import {
   base64UrlEncode,
   bytesToHex,
   concatBytes,
+  deriveDeviceId,
   deriveMailboxId,
   hexToBytes,
   ownerAuthPayload,
@@ -245,6 +246,206 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(mailboxId));
     return { relay, ownerRequest, auth, envelope, mailbox, transfer, chunk, ciphertext, upload, create, otherToken, stub };
   }
+
+
+  it.each(["all", "partial", "expiry", "notifications", "revoked anchor"])("shares one charged object across mailboxes (%s)", async (scenario) => {
+    const excludeTargets = scenario === "partial";
+    const cloudEnv = { ...env, CLOUD_VERIFY_URL: MOCK_CLOUD_VERIFY_URL, CLOUD_VERIFY_SECRET: "test-cloud-secret" };
+    const reservations: number[] = [];
+    cloudHandler = async (req) => {
+      const body = await req.json<{ reservation?: { bytes: number } }>();
+      if (!body.reservation) return Response.json({ allowed: true });
+      reservations.push(body.reservation.bytes);
+      return Response.json({ reserved: true });
+    };
+    const accessKey = "uc_live_test_shared_key";
+    const call = (path: string, method: string, headers = {}, body?: string) => worker.fetch(
+      new Request(`${OFFICIAL_ORIGIN}${path}`, {
+        method, headers: { ...headers, "X-Unic-Relay-Key": accessKey }, body,
+      }), cloudEnv
+    );
+    const targets = await Promise.all(Array.from({ length: 4 }, async () => {
+      const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]) as CryptoKeyPair;
+      const pub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey) as ArrayBuffer);
+      const owner = { pub, priv: pair.privateKey };
+      const mailboxId = (await deriveMailboxId(OFFICIAL_ORIGIN, pub))!;
+      const recipientId = await deriveDeviceId(pub);
+      const mailboxPath = `/v1/relay/mailboxes/${mailboxId}`;
+      const token = crypto.randomUUID();
+      const ownerCall = async (method: string, suffix: string, extraHeaders = {}) => {
+        const path = `${mailboxPath}${suffix}`;
+        return call(path, method, {
+          ...await signOwnerHeaders(owner, method, path, new Uint8Array(), crypto.randomUUID(), OFFICIAL_ORIGIN),
+          ...extraHeaders,
+        });
+      };
+      const senderPath = `/senders/${await tokenHashHex(token)}`;
+      expect((await ownerCall("PUT", senderPath)).status).toBe(204);
+      return { mailboxId, mailboxPath, recipientId, token, senderPath, ownerCall };
+    }));
+    const [anchor, second, third, fourth] = targets;
+    const scope = `shared:${anchor.mailboxId}`;
+    const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(scope));
+    restoreQuotaBindings = () => runInDurableObject(stub, (instance) => {
+      const bindings = (instance as unknown as { env: Env }).env;
+      delete bindings.CLOUD_VERIFY_URL;
+      delete bindings.CLOUD_VERIFY_SECRET;
+    });
+    await runInDurableObject(stub, (instance) => {
+      const bindings = (instance as unknown as { env: Env }).env;
+      bindings.CLOUD_VERIFY_URL = cloudEnv.CLOUD_VERIFY_URL;
+      bindings.CLOUD_VERIFY_SECRET = cloudEnv.CLOUD_VERIFY_SECRET;
+    });
+
+    expect((await call("/healthz", "GET")).headers.get("X-Unic-Relay-Shared-Version")).toBe("1");
+    const id = crypto.randomUUID().replaceAll("-", "");
+    const now = Date.now();
+    const ciphertext = hexToBytes(vector.transfer.ciphertexts_hex[0]);
+    const deliveries = targets.map((target) => ({
+      mailbox_id: target.mailboxId,
+      delivery_token: target.token,
+      envelope: {
+        ...vector.transfer.envelope,
+        v: 2, transfer_id: id, recipient_id: target.recipientId,
+        created_ms: now, expires_ms: now + 60_000,
+        chunk_size: ciphertext.length - 16, total_chunks: 1, total_ciphertext_bytes: ciphertext.length,
+        chunk_hashes: [vector.transfer.envelope.chunk_hashes[0]],
+      },
+    }));
+    const base = `${anchor.mailboxPath}/shared-transfers`;
+    const auth = { Authorization: `Bearer ${anchor.token}`, "Content-Type": "application/json" };
+    const create = (items = deliveries) => call(base, "POST", auth, JSON.stringify({ deliveries: items }));
+    const publish = (exclude: string[] = []) => call(`${base}/${id}/publish`, "POST", auth, JSON.stringify({ exclude }));
+
+    const invalid = structuredClone(deliveries);
+    invalid[1].envelope.chunk_hashes = [base64UrlEncode(new Uint8Array(32))];
+    expect((await create(invalid)).status).toBe(400);
+    if (scenario === "revoked anchor") {
+      expect((await anchor.ownerCall("DELETE", anchor.senderPath)).status).toBe(204);
+      const unauthorized = structuredClone(deliveries);
+      for (const target of unauthorized.slice(1)) target.delivery_token = crypto.randomUUID();
+      expect((await create(unauthorized)).status).toBe(403);
+    }
+    expect(reservations).toEqual([]);
+    const created = await create();
+    expect(created.status).toBe(200);
+    const grant = await created.json<{ upload_urls: { url: string }[] }>();
+    expect(grant.upload_urls).toHaveLength(1);
+    expect((await create()).status).toBe(200);
+    expect(reservations).toEqual([ciphertext.length]);
+    expect((await publish()).status).toBe(409);
+    expect((await fetch(grant.upload_urls[0].url, { method: "PUT", body: ciphertext })).status).toBe(200);
+    const commit = () => call(`${base}/${id}/chunks/0/commit`, "POST", auth);
+    expect((await commit()).status).toBe(204);
+    expect((await commit()).status).toBe(204);
+    await expect.poll(() => mockGlobalObjects.size).toBe(1);
+    for (const target of targets) {
+      const listed = await target.ownerCall("GET", "/transfers");
+      expect(await listed.json()).toEqual({ transfers: [] });
+    }
+
+    const exclusion = excludeTargets ? [third.recipientId] : [];
+    const pending = excludeTargets ? [anchor, second] : scenario === "revoked anchor" ? targets.slice(1) : targets;
+    if (excludeTargets) expect((await fourth.ownerCall("DELETE", fourth.senderPath)).status).toBe(204);
+    const expected = pending.map((target) => target.recipientId).sort();
+    const publishAndCheck = async () => {
+      const published = await publish(exclusion);
+      expect(published.status).toBe(200);
+      expect((await published.json<{ delivered: string[] }>()).delivered.sort()).toEqual(expected);
+    };
+    if (scenario === "notifications") {
+      const wsOptions = { Upgrade: "websocket" };
+      const subscriber = acceptTestWebSocket(await anchor.ownerCall("GET", "/events?notification_ack=1", wsOptions));
+      const ordinary = acceptTestWebSocket(await anchor.ownerCall("GET", "/events", wsOptions));
+      try {
+        await publishAndCheck();
+        const live = await subscriber.nextEvent<AvailabilityFrame>();
+        expect(live.event).toBe("transfer_announced");
+        expect(live.data.envelope?.transfer_id).toBe(id);
+        const notification = live.data.notification_id;
+        expect(notification).toMatch(/^[0-9a-f]{32}$/);
+        const ordinaryFrame = await ordinary.nextEvent<AvailabilityFrame>();
+        expect(ordinaryFrame.event).toBe("transfer_announced");
+        expect(ordinaryFrame.data.envelope?.transfer_id).toBe(id);
+        expect(ordinaryFrame.data.notification_id).toBeUndefined();
+
+        const mailbox = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(anchor.mailboxId));
+        await runInDurableObject(mailbox, (_, state) => {
+          state.storage.sql.exec("UPDATE notifications SET next_attempt_ms = ? WHERE transfer_id = ?", Date.now(), id);
+        });
+        expect(await runDurableObjectAlarm(mailbox)).toBe(true);
+        const retry = await subscriber.nextEvent<AvailabilityFrame>();
+        expect(retry.event).toBe("chunk_ready");
+        expect(retry.data.notification_id).toBe(notification);
+        expect(retry.data.envelope?.transfer_id).toBe(id);
+        expect(retry.data.available_bitmap).toBe(live.data.available_bitmap);
+        expect((await anchor.ownerCall("POST", `/notifications/${notification}/ack`)).status).toBe(204);
+        await publishAndCheck();
+        const stored = await runInDurableObject(mailbox, (_, state) =>
+          state.storage.sql.exec("SELECT notification_id, next_attempt_ms FROM notifications WHERE transfer_id = ?", id)
+            .toArray()
+        );
+        expect(stored).toEqual([{ notification_id: notification, next_attempt_ms: null }]);
+        await ordinary.expectNoMessage(50);
+      } finally {
+        await Promise.all([subscriber.close(), ordinary.close()]);
+      }
+    } else {
+      await publishAndCheck();
+    }
+    expect((await publish([anchor.recipientId])).status).toBe(409);
+
+    const transferPath = `/transfers/${id}`;
+    let snapshotPath = "";
+    for (const target of targets) {
+      const listed = await target.ownerCall("GET", "/transfers");
+      const list = await listed.json<{ transfers: { envelope: { recipient_id: string } }[] }>();
+      const download = await target.ownerCall("GET", `${transferPath}/chunks/0`);
+      if (!pending.includes(target)) {
+        expect(list.transfers).toEqual([]);
+        expect(download.status).toBe(404);
+        continue;
+      }
+      expect(list.transfers.map((row) => row.envelope.recipient_id)).toEqual([target.recipientId]);
+      expect(download.status).toBe(200);
+      const signed = await download.json<{ url: string }>();
+      snapshotPath ||= new URL(signed.url).pathname;
+      expect(new URL(signed.url).pathname).toBe(snapshotPath);
+      const downloaded = await fetch(signed.url);
+      expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(ciphertext);
+    }
+
+    expect((await pending[0].ownerCall("POST", `${transferPath}/ack`)).status).toBe(204);
+    expect((await pending[1].ownerCall("GET", `${transferPath}/chunks/0`)).status).toBe(200);
+    expect(mockGlobalObjects.size).toBe(1);
+    const discard = scenario === "expiry" ? pending.slice(1, -1) : pending.slice(1);
+    for (const target of discard) {
+      expect((await target.ownerCall("DELETE", transferPath)).status).toBe(204);
+    }
+    if (scenario === "expiry") {
+      const last = pending.at(-1)!;
+      const lastStub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(last.mailboxId));
+      for (const [instance, table] of [[stub, "shared_batches"], [lastStub, "shared_receipts"]] as const) {
+        await runInDurableObject(instance, (_, state) => {
+          const expired = Date.now() - 1;
+          state.storage.sql.exec("UPDATE transfers_v2 SET expires_at_ms = ? WHERE transfer_id = ?", expired, id);
+          state.storage.sql.exec(`UPDATE ${table} SET expires_at_ms = ? WHERE transfer_id = ?`, expired, id);
+        });
+        expect(await runDurableObjectAlarm(instance)).toBe(true);
+      }
+      expect((await last.ownerCall("GET", `${transferPath}/chunks/0`)).status).toBe(404);
+      await expect.poll(() => mockGlobalObjects.size).toBe(0);
+      expect(reservations).toEqual([ciphertext.length]);
+      return;
+    }
+
+    await expect.poll(() => mockGlobalObjects.size).toBe(0);
+    const replay = await publish(exclusion);
+    expect((await replay.json<{ delivered: string[] }>()).delivered.sort()).toEqual(expected);
+    expect((await create()).status).toBe(200);
+    expect(reservations).toEqual([ciphertext.length]);
+    expect(await (await anchor.ownerCall("GET", "/transfers")).json()).toEqual({ transfers: [] });
+  });
 
   it.each([false, true])("uses the Cloud service for auth and quota on direct COS transfers (quota denied: %s)", async (denied) => {
     const { TEST_CLOUD_VERIFY } = env as Env & { TEST_CLOUD_VERIFY: Fetcher };

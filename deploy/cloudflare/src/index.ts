@@ -43,6 +43,8 @@ import {
   type StorageProfile,
 } from "./s3";
 
+import { sharedObjectScope, SHARED_VERSION_HEADER } from "./shared-transfer";
+
 export { MailboxDurableObject } from "./mailbox-do";
 export {
   AccountDurableObject,
@@ -756,6 +758,7 @@ export default {
         const healthHeaders = {
           "X-Unic-Relay-Inline-Max-Bytes": String(FIXED_INLINE_MAX_BYTES),
           "X-Unic-Relay-Direct-Max-Bytes": String(FIXED_DIRECT_MAX_BYTES),
+          [SHARED_VERSION_HEADER]: "1",
         };
         if (request.method === "HEAD") {
           return new Response(null, {
@@ -804,12 +807,14 @@ export default {
 
       const prefix = "/v1/relay/mailboxes/";
       const rawParts = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length).split("/") : [];
+      const isSharedTransfer = rawParts[1] === "shared-transfers";
+      const isSharedCreate = isSharedTransfer && request.method === "POST" && rawParts.length === 2;
       const isReservedCreate = request.method === "POST" && rawParts.length === 2 && rawParts[1] === "reserved-transfers";
       const reservationCancel = request.method === "DELETE" && rawParts.length === 3 && rawParts[1] === "transfers"
         ? request.headers.get(RESERVATION_CANCEL_HEADER)
         : null;
       const isCreateTransfer = request.method === "POST" && rawParts.length === 2 &&
-        (rawParts[1] === "transfers" || isReservedCreate);
+        (rawParts[1] === "transfers" || isReservedCreate || isSharedCreate);
       const isEventsStream = request.method === "GET" && rawParts.length === 2 && rawParts[1] === "events";
 
       if (isEventsStream && request.headers.get("Upgrade")?.trim().toLowerCase() !== "websocket") {
@@ -913,14 +918,14 @@ export default {
         forwardedHeaders.set("X-Internal-Max-Transfer-Bytes", String(authResult.maxTransferBytes));
       }
 
-      if (isCreateTransfer) {
+      if (isCreateTransfer || isSharedTransfer) {
         if (authResult.subject) {
           forwardedHeaders.set("X-Internal-Cloud-Subject", authResult.subject);
         }
         if (authResult.cloudKeyHash) {
           forwardedHeaders.set("X-Internal-Cloud-Key-Hash", authResult.cloudKeyHash);
         }
-        if (authority) {
+        if (isCreateTransfer && authority) {
           if (authResult.subject || authResult.cloudKeyHash) {
             if (authority.mode === "paused") {
               return Response.json(
@@ -942,10 +947,11 @@ export default {
       }
 
       const mailboxId = rawParts[0];
-      const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(mailboxId));
+      const scope = isSharedTransfer ? sharedObjectScope(mailboxId) : mailboxId;
+      const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(scope));
       const rawContentType = (request.headers.get("Content-Type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
       const resp =
-        isCreateTransfer && !isReservedCreate && rawContentType === DIRECT_CONTENT_TYPE
+        isCreateTransfer && !isReservedCreate && !isSharedTransfer && rawContentType === DIRECT_CONTENT_TYPE
           ? await handleEdgeDirectUpload(
               request,
               env,

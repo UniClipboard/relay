@@ -203,6 +203,34 @@ individual operation takes at least 250 ms. The storage steps identify the
 upload HEAD, snapshot copy, and snapshot HEAD. The timing fields contain no
 request payloads, object keys, or credentials.
 
+### Shared offline uploads
+
+The Worker advertises `X-Unic-Relay-Shared-Version: 1` on `/healthz`.
+A capable client can upload one encrypted payload for two to eight authorized
+recipients on the same Relay origin. The shared create request supplies one
+recipient-specific v2 envelope and delivery token per mailbox. The Worker
+charges the sending account once and returns storage PUT grants for a single
+payload. Raw delivery tokens stay out of persistent state.
+
+The sender uses `POST /v1/relay/mailboxes/{anchor}/shared-transfers`, then
+`POST .../{transfer_id}/chunks/{index}/commit` for each uploaded chunk.
+`POST .../{transfer_id}/publish` checks authorization and admits each
+recipient independently after all chunks are committed. Publish can exclude
+recipients whose local send authorization changed while the upload was in
+flight. If the anchor token has been revoked, other authorized recipients
+can still receive the upload. An identical create or publish retry uses the
+same batch, charge, and receipt state.
+
+Recipients list, download, and acknowledge their own entries through the
+existing mailbox endpoints. Notification-capable WebSocket subscriptions use
+the normal notification retry and acknowledgment protocol. All authorized
+recipients read the same immutable ciphertext objects. A transfer
+acknowledgment, discard, or token revocation removes only that recipient's
+entry. The shared payload is removed once all admitted
+entries have ended, or when it expires. Each download still transfers a
+separate copy over the network. Clients and Relays without the shared capability
+use the existing per-recipient protocol.
+
 ### Production Secrets & Dry Run
 
 Set production secrets via Wrangler (never commit them to `wrangler.jsonc`):

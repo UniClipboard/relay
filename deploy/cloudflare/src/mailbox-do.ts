@@ -46,6 +46,22 @@ import {
   type StorageProfile,
 } from "./s3";
 
+import {
+  MAX_SHARED_RECIPIENTS,
+  sameSharedPayload,
+  SHARED_ENVELOPE_VERSION,
+  type SharedBatchRow,
+  type SharedDelivery,
+  type SharedDeliveryRow,
+  sharedEnvelope,
+  sharedObjectScope,
+  validSharedDelivery,
+} from "./shared-transfer";
+
+const MAX_SHARED_MANIFEST_BYTES = MAX_SHARED_RECIPIENTS * MAX_ENVELOPE_JSON_BYTES;
+const SHARED_PENDING = 0;
+const SHARED_ACCEPTED = 1;
+const SHARED_REJECTED = 2;
 const DEFAULT_MAX_TRANSFER_BYTES = 25 * 1024 * 1024;
 const DEFAULT_TTL_SEC = 600;
 const DEFAULT_MAX_TTL_SEC = 1800;
@@ -101,6 +117,13 @@ type TransferRow = {
   storage_profile: string;
   direct_pending: number;
 };
+
+type SharedReceiptRow = {
+  scope: string;
+  manifest_hash: string;
+  expires_at_ms: number;
+};
+type SharedCreate = { sender: SenderRow; payloadHash: string };
 
 type CommittedChunk = { size: number; key: string; etag: string; fallback?: true };
 type FallbackChunk = { size: number; key: string; fallback: true; staged_etag?: string };
@@ -198,6 +221,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
   private readonly deletingTransfers = new Set<string>();
   private readonly fallbackWrites = new Set<string>();
   private fallbackUploadBytes = 0;
+  private readonly sharedPublishes = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -297,6 +321,33 @@ export class MailboxDurableObject extends DurableObject<Env> {
         PRIMARY KEY (sender_hash, transfer_id)
       );
       CREATE INDEX IF NOT EXISTS reserved_cancellation_expiry ON reserved_cancellations (expires_at_ms);
+      CREATE TABLE IF NOT EXISTS shared_batches (
+        transfer_id TEXT PRIMARY KEY,
+        manifest_hash TEXT NOT NULL,
+        anchor_sender_hash TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        exclusion_json TEXT,
+        published INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS shared_deliveries (
+        transfer_id TEXT NOT NULL REFERENCES shared_batches (transfer_id) ON DELETE CASCADE,
+        mailbox_id TEXT NOT NULL,
+        recipient_id TEXT NOT NULL,
+        token_hash TEXT NOT NULL,
+        envelope_json TEXT NOT NULL,
+        outcome INTEGER NOT NULL,
+        released INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (transfer_id, mailbox_id)
+      );
+      CREATE TABLE IF NOT EXISTS shared_receipts (
+        transfer_id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        manifest_hash TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS shared_batch_expiry ON shared_batches (expires_at_ms);
+      CREATE INDEX IF NOT EXISTS shared_receipt_expiry ON shared_receipts (expires_at_ms);
     `);
 
     const cols = this.ctx.storage.sql
@@ -356,6 +407,17 @@ export class MailboxDurableObject extends DurableObject<Env> {
     reserved = this.getReservedTransfer(transfer.transfer_id)
   ): Promise<boolean> {
     const id = transfer.transfer_id;
+    const receipt = this.getSharedReceipt(id);
+    if (receipt) {
+      // Keep the receipt tombstone through expiry to make publish replay harmless.
+      this.ctx.storage.sql.exec("DELETE FROM transfers_v2 WHERE transfer_id = ?", id);
+      if (mailboxId) {
+        this.ctx.waitUntil(this.mailboxStub(receipt.scope)
+          .releaseSharedReceipt(id, mailboxId, receipt.manifest_hash).catch(() => undefined));
+      }
+      return true;
+    }
+    const shared = this.getSharedBatch(id);
     const operations = this.chunkOperations.get(id);
     this.deletingTransfers.add(id);
     this.chunkOperations.delete(id);
@@ -373,6 +435,16 @@ export class MailboxDurableObject extends DurableObject<Env> {
           "UPDATE transfer_reservations SET status = 'released' WHERE transfer_id = ? AND status = 'committed'",
           id
         );
+        if (shared && mailboxId && s3) {
+          for (const key of this.storedObjectKeys(transfer)) {
+            this.queueObjectCleanup(key, profile, nowMs, nowMs + FALLBACK_CLEANUP_WINDOW_MS);
+          }
+          const cleanupAt = Math.max(nowMs, transfer.expires_at_ms + RESERVED_UPLOAD_CLEANUP_GRACE_MS);
+          for (let index = 0; index < transfer.total_chunks; index++) {
+            this.queueObjectCleanup(s3.objectKey(mailboxId, id, index), profile, cleanupAt,
+              cleanupAt + FALLBACK_CLEANUP_WINDOW_MS);
+          }
+        }
         if (reserved) {
           this.terminateReservedTransfer(reserved, nowMs);
           for (const key of storedKeys) {
@@ -386,7 +458,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         }
       });
       const finishing = reserved ? this.flushReservedQuota(id) : Promise.resolve(true);
-      if (reserved) await this.scheduleNextAlarm();
+      if (reserved || shared) await this.scheduleNextAlarm();
       // Removing the operation map prevents new mutations by in-flight handlers.
       if (operations) await Promise.allSettled(operations.values());
       if (reserved) {
@@ -396,6 +468,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
           )),
           reservedUploadKey && s3 ? s3.deleteObject(reservedUploadKey).catch(() => undefined) : null,
         ]);
+      } else if (shared && s3) {
+        await Promise.all(this.storedObjectKeys(transfer).map((key) =>
+          s3.deleteObject(key).then(() => this.clearFallbackCleanup(key), () => undefined)));
       } else if (!isPureInlineTransfer(transfer) && mailboxId && s3) {
         await this.deleteTransferObjects(s3, mailboxId, transfer);
       }
@@ -516,6 +591,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
         r: number | null;
         rt: number | null;
         rc: number | null;
+        sb: number | null;
+        sr: number | null;
       }>(
         `SELECT
            (SELECT MIN(expires_at_ms) FROM transfers_v2) AS t,
@@ -526,10 +603,12 @@ export class MailboxDurableObject extends DurableObject<Env> {
              WHEN next_attempt_ms IS NOT NULL THEN next_attempt_ms
              WHEN terminal = 1 THEN retain_until_ms
              ELSE expires_at_ms END) FROM reserved_transfers) AS rt,
-           (SELECT MIN(expires_at_ms) FROM reserved_cancellations) AS rc`
+           (SELECT MIN(expires_at_ms) FROM reserved_cancellations) AS rc,
+           (SELECT MIN(expires_at_ms) FROM shared_batches) AS sb,
+           (SELECT MIN(expires_at_ms) FROM shared_receipts) AS sr`
       )
       .one();
-    for (const v of [row.t, row.n, row.f, row.r, row.rt, row.rc]) {
+    for (const v of [row.t, row.n, row.f, row.r, row.rt, row.rc, row.sb, row.sr]) {
       if (v !== null) candidates.push(v);
     }
     if (this.notificationWebSockets().length > 0) {
@@ -578,13 +657,27 @@ export class MailboxDurableObject extends DurableObject<Env> {
        AND NOT EXISTS (SELECT 1 FROM transfers_v2 t WHERE t.transfer_id = r.transfer_id)`,
       nowMs
     ).toArray();
-    if (expiredTransfers.length === 0 && expiredIntents.length === 0) return Promise.resolve();
+    if (expiredTransfers.length === 0 && expiredIntents.length === 0) {
+      this.sweepExpiredSharedState(nowMs);
+      return Promise.resolve();
+    }
     const cleanup = Promise.all([
       ...expiredTransfers.map((tr) => this.deleteStoredTransfer(mbId, tr)),
       ...expiredIntents.map((r) => this.cancelReservedIntent(r, nowMs)),
-    ]).then(() => undefined);
+    ]).then(() => this.sweepExpiredSharedState(nowMs));
     this.ctx.waitUntil(cleanup);
     return cleanup;
+  }
+
+  private sweepExpiredSharedState(nowMs: number): void {
+    this.ctx.storage.sql.exec(
+      `DELETE FROM shared_batches WHERE expires_at_ms <= ?
+       AND NOT EXISTS (SELECT 1 FROM transfers_v2 t WHERE t.transfer_id = shared_batches.transfer_id)`, nowMs
+    );
+    this.ctx.storage.sql.exec(
+      `DELETE FROM shared_receipts WHERE expires_at_ms <= ?
+       AND NOT EXISTS (SELECT 1 FROM transfers_v2 t WHERE t.transfer_id = shared_receipts.transfer_id)`, nowMs
+    );
   }
 
   private clearFallbackCleanup(key: string): void {
@@ -900,6 +993,22 @@ export class MailboxDurableObject extends DurableObject<Env> {
     };
   }
 
+  private recordNotification(transferId: string, nowMs: number, restartPending = false): string | undefined {
+    return this.ctx.storage.sql.exec<{ notification_id: string }>(
+      `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(transfer_id) DO UPDATE
+         SET next_attempt_ms = excluded.next_attempt_ms, retry_delay_ms = excluded.retry_delay_ms
+         WHERE ? AND notifications.next_attempt_ms IS NOT NULL
+       RETURNING notification_id`,
+      crypto.randomUUID().replaceAll("-", ""),
+      transferId,
+      nowMs + NOTIFICATION_RETRY_MS,
+      NOTIFICATION_RETRY_MS,
+      restartPending ? 1 : 0
+    ).toArray()[0]?.notification_id;
+  }
+
   private recordEvent(evt: Omit<RelayEvent, "id">): RelayEvent {
     const inserted = this.ctx.storage.sql
       .exec<{ id: number }>(
@@ -960,8 +1069,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
     return { ...signed, size: chunk.size };
   }
 
-  private validateEnvelope(env: Envelope, maxBytes: number, nowMs: number): { expiresAtMs: number } | Response {
-    if (!env || env.v !== VERSION || !validTransferId(env.transfer_id)) {
+  private validateEnvelope(env: Envelope, maxBytes: number, nowMs: number, version = VERSION): { expiresAtMs: number } | Response {
+    if (!env || env.v !== version || !validTransferId(env.transfer_id)) {
       return jsonErr(400, "invalid_envelope");
     }
     if (
@@ -1029,6 +1138,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       return jsonErr(400, "invalid_path");
     }
     const mailboxId = parts[0];
+    if (parts[1] === "shared-transfers") return this.routeSharedRequest(request, mailboxId, parts);
     if (parts.length === 2 && parts[1] === "reserved-transfers") {
       if (request.method !== "POST") return jsonErr(405, "method_not_allowed");
       return this.handleCreateTransfer(request, mailboxId, true);
@@ -1159,13 +1269,359 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (authErr) return authErr;
 
     this.ctx.storage.sql.exec("DELETE FROM senders WHERE token_hash = ?", tokenHash);
+    const shared = this.ctx.storage.sql.exec<TransferRow>(
+      `SELECT t.* FROM transfers_v2 t JOIN shared_receipts s USING (transfer_id)
+       WHERE t.sender_hash = ?`, tokenHash
+    ).toArray();
+    for (const receipt of shared) await this.deleteStoredTransfer(mailboxId, receipt);
     return new Response(null, { status: 204 });
   }
 
-  private async handleCreateTransfer(request: Request, mailboxId: string, releasable = false): Promise<Response> {
+  private mailboxStub(scope: string): DurableObjectStub<MailboxDurableObject> {
+    return this.env.MAILBOX_DO.get(this.env.MAILBOX_DO.idFromName(scope));
+  }
+
+  private getSharedBatch(id: string): SharedBatchRow | undefined {
+    return this.ctx.storage.sql.exec<SharedBatchRow>(
+      "SELECT * FROM shared_batches WHERE transfer_id = ?", id
+    ).toArray()[0];
+  }
+
+  private getSharedReceipt(id: string): SharedReceiptRow | undefined {
+    return this.ctx.storage.sql.exec<SharedReceiptRow>(
+      "SELECT * FROM shared_receipts WHERE transfer_id = ?", id
+    ).toArray()[0];
+  }
+
+  private sharedDeliveries(id: string): SharedDeliveryRow[] {
+    return this.ctx.storage.sql.exec<SharedDeliveryRow>(
+      "SELECT * FROM shared_deliveries WHERE transfer_id = ? ORDER BY mailbox_id", id
+    ).toArray();
+  }
+
+  private sharedAccount(request: Request): string {
+    return request.headers.get("X-Internal-Cloud-Subject")?.trim() ||
+      request.headers.get("X-Internal-Cloud-Key-Hash")?.trim() || "";
+  }
+
+  private async routeSharedRequest(request: Request, mailboxId: string, parts: string[]): Promise<Response> {
+    if (request.method !== "POST") return jsonErr(405, "method_not_allowed");
+    const token = this.bearerToken(request);
+    if (!token) return jsonErr(401, "unauthorized");
+    const senderHash = await tokenHashHex(token);
+    const scope = sharedObjectScope(mailboxId);
+    if (parts.length === 2) return this.handleSharedCreate(request, mailboxId, scope, senderHash);
+
+    const id = parts[2];
+    if (!validTransferId(id)) return jsonErr(400, "invalid_transfer_id");
+    const batch = this.getSharedBatch(id);
+    if (!batch || batch.expires_at_ms <= Date.now()) return jsonErr(404, "not_found");
+    if (batch.anchor_sender_hash !== senderHash || batch.account_id !== this.sharedAccount(request)) {
+      return jsonErr(403, "forbidden");
+    }
+    if (parts.length === 4 && parts[3] === "publish") return this.handleSharedPublish(request, scope, batch);
+    if (parts.length !== 6 || parts[3] !== "chunks") return jsonErr(404, "not_found");
+    const index = parseChunkIndex(parts[4]);
+    if (index === null) return jsonErr(400, "invalid_chunk_index");
+    if (batch.exclusion_json !== null) return jsonErr(409, "shared_publish_started");
+
+    // The batch is already authenticated against its own creation intent. The
+    // anchor recipient can revoke its delivery token without blocking other recipients.
+    const sender = { token_hash: senderHash, max_bytes: this.maxTransferBytes };
+    if (parts[5] === "upload-url") return this.handleChunkUploadURL(request, scope, id, index, sender);
+    if (parts[5] === "commit") return this.handleCommitChunk(request, scope, id, index, sender);
+    return jsonErr(404, "not_found");
+  }
+
+  private async handleSharedCreate(
+    request: Request, mailboxId: string, scope: string, senderHash: string
+  ): Promise<Response> {
+    const raw = await readLimited(request.body, MAX_SHARED_MANIFEST_BYTES);
+    if (!raw) return jsonErr(413, "envelope_too_large");
+    let deliveries: SharedDelivery[];
+    try {
+      deliveries = (JSON.parse(new TextDecoder().decode(raw)) as {
+        deliveries?: SharedDelivery[];
+      })?.deliveries ?? [];
+    } catch {
+      return jsonErr(400, "invalid_json");
+    }
+    if (!Array.isArray(deliveries) || deliveries.length < 2 || deliveries.length > MAX_SHARED_RECIPIENTS ||
+        !deliveries.every(validSharedDelivery) || deliveries[0].mailbox_id !== mailboxId ||
+        new Set(deliveries.map((d) => d.mailbox_id)).size !== deliveries.length ||
+        new Set(deliveries.map((d) => d.envelope.recipient_id)).size !== deliveries.length) {
+      return jsonErr(400, "invalid_shared_manifest");
+    }
+
+    const now = Date.now();
+    const primary = sharedEnvelope(deliveries[0].envelope);
+    const validated = this.validateEnvelope(primary, this.maxTransferBytes, now, SHARED_ENVELOPE_VERSION);
+    if (validated instanceof Response) return validated;
+    const fullChunks = (primary.total_chunks - 1) * (primary.chunk_size + GCM_TAG_SIZE);
+    const lastChunkBytes = primary.total_ciphertext_bytes - fullChunks;
+    if (primary.created_ms > now + 5 * 60_000 || primary.expires_ms > now + this.maxTtlMs ||
+        lastChunkBytes <= GCM_TAG_SIZE || lastChunkBytes > primary.chunk_size + GCM_TAG_SIZE) {
+      return jsonErr(400, "invalid_shared_manifest");
+    }
+
+    const candidates: SharedDeliveryRow[] = [];
+    for (const delivery of deliveries) {
+      const env = sharedEnvelope(delivery.envelope);
+      const valid = this.validateEnvelope(env, this.maxTransferBytes, now, SHARED_ENVELOPE_VERSION);
+      if (valid instanceof Response) return valid;
+      if (!sameSharedPayload(primary, env)) return jsonErr(400, "invalid_shared_manifest");
+      const envelopeJson = JSON.stringify(env);
+      if (utf8Bytes(envelopeJson).length > MAX_ENVELOPE_JSON_BYTES) return jsonErr(413, "envelope_too_large");
+      candidates.push({
+        mailbox_id: delivery.mailbox_id,
+        recipient_id: env.recipient_id,
+        token_hash: await tokenHashHex(delivery.delivery_token),
+        envelope_json: envelopeJson,
+        outcome: SHARED_PENDING,
+        released: 0,
+      });
+    }
+    if (candidates[0].token_hash !== senderHash) return jsonErr(403, "forbidden");
+    candidates.sort((a, b) => a.mailbox_id.localeCompare(b.mailbox_id));
+    const manifestHash = bytesToHex(await sha256(utf8Bytes(JSON.stringify(candidates))));
+    const account = this.sharedAccount(request);
+    const transferId = primary.transfer_id;
+
+    this.setMailboxId(scope);
+    this.sweepExpired(scope, now);
+    let batch = this.getSharedBatch(transferId);
+    let maxBytes = this.maxTransferBytes;
+    if (!batch) {
+      const rawMax = request.headers.get("X-Internal-Max-Transfer-Bytes");
+      const allowed = await Promise.all(candidates.map((candidate) => this.mailboxStub(candidate.mailbox_id)
+        .sharedSenderMax(candidate.token_hash, rawMax)));
+      // Payload control is bound to the initial bearer hash and sending account.
+      // The anchor is a routing choice and may have lost its own delivery authorization.
+      maxBytes = Math.max(...allowed);
+      if (maxBytes === 0) return jsonErr(403, "forbidden");
+      if (primary.total_ciphertext_bytes > maxBytes) return jsonErr(413, "payload_too_large");
+
+      batch = this.getSharedBatch(transferId);
+      if (!batch) {
+        const count = this.ctx.storage.sql.exec<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM shared_batches b WHERE b.account_id = ? AND b.expires_at_ms > ?
+           AND (b.published = 0 OR EXISTS (SELECT 1 FROM transfers_v2 t WHERE t.transfer_id = b.transfer_id))`,
+          account, now
+        ).one().n;
+        if (count >= this.maxTransfers) return jsonErr(429, "mailbox_full");
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO shared_batches (transfer_id, manifest_hash, anchor_sender_hash, account_id, expires_at_ms)
+             VALUES (?, ?, ?, ?, ?)`, transferId, manifestHash, senderHash, account, validated.expiresAtMs
+          );
+          candidates.forEach((candidate, index) => this.ctx.storage.sql.exec(
+            `INSERT INTO shared_deliveries (transfer_id, mailbox_id, recipient_id, token_hash, envelope_json, outcome)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            transferId, candidate.mailbox_id, candidate.recipient_id, candidate.token_hash, candidate.envelope_json,
+            allowed[index] >= primary.total_ciphertext_bytes ? SHARED_PENDING : SHARED_REJECTED
+          ));
+        });
+      }
+    }
+    if (batch && (batch.manifest_hash !== manifestHash || batch.account_id !== account ||
+        batch.anchor_sender_hash !== senderHash)) return jsonErr(409, "already_exists");
+    if (batch?.published) {
+      const existing = this.getTransfer(transferId);
+      return Response.json({
+        transfer_id: transferId,
+        expires_at_ms: existing?.expires_at_ms ?? batch.expires_at_ms,
+        max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
+        upload_mode: "presigned",
+        upload_urls: [],
+      });
+    }
+
+    await this.scheduleNextAlarm();
+    const headers = new Headers(request.headers);
+    headers.set("Content-Type", "application/json");
+    headers.delete("Content-Length");
+    const create = new Request(request.url, { method: "POST", headers, body: JSON.stringify(primary) });
+    return this.handleCreateTransfer(create, scope, false, {
+      sender: { token_hash: senderHash, max_bytes: maxBytes },
+      payloadHash: manifestHash,
+    });
+  }
+
+  async sharedSenderMax(tokenHash: string, accountMax: string | null): Promise<number> {
+    const sender = this.readSender(tokenHash);
+    return sender ? this.effectiveSenderMaxBytes(sender, accountMax) : 0;
+  }
+
+  private async sharedUploadResponse(scope: string, transfer: TransferRow): Promise<Response> {
+    const now = Date.now();
+    if (transfer.expires_at_ms <= now) return jsonErr(410, "gone");
+    const s3 = this.getS3ClientForProfile(parseStorageProfile(transfer.storage_profile));
+    if (!s3) return jsonErr(503, "s3_not_configured");
+    const bitmap = decodeBitmap(transfer.available_b64, transfer.total_chunks);
+    const ttl = this.presignTtlFor(now, transfer.expires_at_ms, s3.presignTtlSec);
+    const indexes = Array.from({ length: Math.min(transfer.total_chunks, MAX_INLINE_UPLOAD_URLS) }, (_, i) => i);
+    const urls = await Promise.all(indexes.filter((i) => !bitmap || !hasBit(bitmap, i)).map(async (index) => ({
+      index,
+      ...await s3.presignPut(s3.objectKey(scope, transfer.transfer_id, index), ttl, now),
+    })));
+    return Response.json({
+      transfer_id: transfer.transfer_id,
+      expires_at_ms: transfer.expires_at_ms,
+      max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
+      upload_mode: "presigned",
+      upload_urls: urls,
+    });
+  }
+
+  private async handleSharedPublish(request: Request, scope: string, batch: SharedBatchRow): Promise<Response> {
+    const raw = await readLimited(request.body, 1024);
+    if (!raw) return jsonErr(413, "body_too_large");
+    let exclude: string[];
+    try {
+      exclude = raw.length === 0 ? [] :
+        (JSON.parse(new TextDecoder().decode(raw)) as { exclude?: string[] })?.exclude ?? [];
+    } catch {
+      return jsonErr(400, "invalid_json");
+    }
+    const id = batch.transfer_id;
+    const deliveries = this.sharedDeliveries(id);
+    if (!Array.isArray(exclude) || new Set(exclude).size !== exclude.length ||
+        exclude.some((recipient) => !deliveries.some((delivery) => delivery.recipient_id === recipient))) {
+      return jsonErr(400, "invalid_shared_exclusion");
+    }
+
+    const exclusionJson = JSON.stringify(exclude.sort());
+    const latest = this.getSharedBatch(id);
+    if (!latest || latest.expires_at_ms <= Date.now()) return jsonErr(410, "gone");
+    if (latest.exclusion_json !== null && latest.exclusion_json !== exclusionJson) {
+      return jsonErr(409, "shared_publish_conflict");
+    }
+    if (latest.published) return this.sharedResult(id);
+    if (this.sharedPublishes.has(id)) return jsonErr(503, "shared_publish_pending");
+
+    const transfer = this.getTransfer(id);
+    if (!transfer || transfer.expires_at_ms <= Date.now() || this.deletingTransfers.has(id)) {
+      return jsonErr(410, "gone");
+    }
+    if (this.chunkOperations.has(id)) return jsonErr(409, "upload_in_progress");
+    const sizes = readChunkSizes(transfer);
+    for (let index = 0; index < transfer.total_chunks; index++) {
+      const part = sizes[index];
+      const fullSize = transfer.chunk_size + GCM_TAG_SIZE;
+      const expected = index === transfer.total_chunks - 1
+        ? transfer.total_ciphertext_bytes - index * fullSize : fullSize;
+      if (!part || typeof part === "number" || !("etag" in part) || part.size !== expected) {
+        return jsonErr(409, "shared_payload_incomplete");
+      }
+    }
+
+    this.ctx.storage.sql.exec("UPDATE shared_batches SET exclusion_json = ? WHERE transfer_id = ?", exclusionJson, id);
+    this.sharedPublishes.add(id);
+    try {
+      return await this.publishSharedDeliveries(request, scope, batch, deliveries, transfer, exclude);
+    } finally {
+      this.sharedPublishes.delete(id);
+    }
+  }
+
+  private async publishSharedDeliveries(
+    request: Request, scope: string, batch: SharedBatchRow, deliveries: SharedDeliveryRow[],
+    transfer: TransferRow, exclude: string[]
+  ): Promise<Response> {
+    const id = batch.transfer_id;
+    const completed = await Promise.allSettled(
+      deliveries.filter((delivery) => delivery.outcome === SHARED_PENDING).map(async (delivery) => {
+        const accepted = !exclude.includes(delivery.recipient_id) &&
+          await this.mailboxStub(delivery.mailbox_id).publishSharedReceipt(
+            delivery.mailbox_id, scope, batch.manifest_hash, delivery, transfer,
+            request.headers.get("X-Internal-Max-Transfer-Bytes")
+          );
+        this.ctx.storage.sql.exec(
+          "UPDATE shared_deliveries SET outcome = ? WHERE transfer_id = ? AND mailbox_id = ? AND outcome = ?",
+          accepted ? SHARED_ACCEPTED : SHARED_REJECTED, id, delivery.mailbox_id, SHARED_PENDING
+        );
+      })
+    );
+    if (completed.some((result) => result.status === "rejected")) return jsonErr(503, "shared_publish_pending");
+    this.ctx.storage.sql.exec("UPDATE shared_batches SET published = 1 WHERE transfer_id = ?", id);
+    await this.releaseSharedPayloadIfComplete(id, scope);
+    return this.sharedResult(id);
+  }
+
+  private sharedResult(id: string): Response {
+    return Response.json({
+      delivered: this.sharedDeliveries(id)
+        .filter((delivery) => delivery.outcome === SHARED_ACCEPTED)
+        .map((delivery) => delivery.recipient_id),
+    });
+  }
+
+  async publishSharedReceipt(
+    mailboxId: string, scope: string, manifestHash: string,
+    delivery: SharedDeliveryRow, transfer: TransferRow, accountMax: string | null
+  ): Promise<boolean> {
+    const id = transfer.transfer_id;
+    const now = Date.now();
+    if (now >= transfer.expires_at_ms) return false;
+    const receipt = this.getSharedReceipt(id);
+    if (receipt) return receipt.scope === scope && receipt.manifest_hash === manifestHash;
+    const sender = this.readSender(delivery.token_hash);
+    if (!sender || transfer.total_ciphertext_bytes > this.effectiveSenderMaxBytes(sender, accountMax) ||
+        this.getTransfer(id) || this.getReservedTransfer(id) || this.deletingTransfers.has(id) ||
+        this.ctx.storage.sql.exec("SELECT 1 FROM transfer_reservations WHERE transfer_id = ?", id).toArray().length > 0 ||
+        this.activeTransferCount() >= this.maxTransfers) return false;
+
+    this.setMailboxId(mailboxId);
+    const envelope = JSON.parse(delivery.envelope_json) as Envelope;
+    const { event, notificationId } = this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO shared_receipts VALUES (?, ?, ?, ?)", id, scope, manifestHash, transfer.expires_at_ms
+      );
+      this.ctx.storage.sql.exec(
+        `INSERT INTO transfers_v2 (transfer_id, sender_hash, envelope_json, chunk_sizes_json, available_b64,
+          total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, sender.token_hash, delivery.envelope_json, transfer.chunk_sizes_json, transfer.available_b64,
+        transfer.total_chunks, transfer.chunk_size, transfer.total_ciphertext_bytes, transfer.expires_at_ms,
+        transfer.storage_profile
+      );
+      const notificationId = this.recordNotification(id, now);
+      const event = this.recordEvent({
+        event: "transfer_announced",
+        transfer_id: id,
+        envelope,
+        available_bitmap: transfer.available_b64,
+        expires_at_ms: transfer.expires_at_ms,
+      });
+      return { event, notificationId };
+    });
+    this.broadcastEvent(event, undefined, notificationId ? { notification_id: notificationId, envelope } : undefined);
+    await this.scheduleNextAlarm();
+    return true;
+  }
+
+  async releaseSharedReceipt(id: string, mailboxId: string, manifestHash: string): Promise<void> {
+    const batch = this.getSharedBatch(id);
+    if (!batch || batch.manifest_hash !== manifestHash) return;
+    this.ctx.storage.sql.exec(
+      "UPDATE shared_deliveries SET released = 1 WHERE transfer_id = ? AND mailbox_id = ?", id, mailboxId
+    );
+    const scope = this.getMailboxId();
+    if (scope) await this.releaseSharedPayloadIfComplete(id, scope);
+  }
+
+  private async releaseSharedPayloadIfComplete(id: string, scope: string): Promise<void> {
+    const batch = this.getSharedBatch(id);
+    if (!batch?.published || this.deletingTransfers.has(id) ||
+        this.sharedDeliveries(id).some((delivery) => delivery.outcome === SHARED_ACCEPTED && !delivery.released)) return;
+    const transfer = this.getTransfer(id);
+    if (transfer) await this.deleteStoredTransfer(scope, transfer);
+  }
+
+  private async handleCreateTransfer(request: Request, mailboxId: string, releasable = false, shared?: SharedCreate): Promise<Response> {
     const tok = this.bearerToken(request);
     if (!tok) return jsonErr(401, "unauthorized");
-    const sender = await this.authorizeSender(tok);
+    const sender = shared?.sender ?? await this.authorizeSender(tok);
     if (!sender) return jsonErr(403, "forbidden");
 
     const requestedProfile = parseStorageProfile(request.headers.get("X-Internal-Storage-Profile"));
@@ -1245,7 +1701,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         : senderMaxBytes;
 
       const nowMs = Date.now();
-      const validated = this.validateEnvelope(env, effectiveMaxBytes, nowMs);
+      const validated = this.validateEnvelope(env, effectiveMaxBytes, nowMs, shared ? SHARED_ENVELOPE_VERSION : VERSION);
       if (validated instanceof Response) return validated;
       if (releasable) {
         if (env.total_chunks !== 1) return jsonErr(400, "invalid_chunk_count");
@@ -1293,7 +1749,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }
 
       const envJson = JSON.stringify(env);
-      const payloadHash = bytesToHex(await sha256(utf8Bytes(envJson)));
+      const payloadHash = shared?.payloadHash ?? bytesToHex(await sha256(utf8Bytes(envJson)));
       this.sweepExpired(mailboxId, nowMs);
 
       type DirectUploadHandoff = {
@@ -1309,23 +1765,25 @@ export class MailboxDurableObject extends DurableObject<Env> {
         const signingAtMs = Date.now();
         // Re-read sender authorization & max_bytes inside the creation barrier after reading request.body,
         // before any quota charge, DB write, presigning, or SSE event.
-        const currentSender = this.readSender(sender.token_hash);
+        const currentSender = shared?.sender ?? this.readSender(sender.token_hash);
         if (!currentSender) return jsonErr(403, "forbidden");
         const barrierValidated = this.validateEnvelope(
           env,
           this.effectiveSenderMaxBytes(currentSender, rawInternalMax),
-          signingAtMs
+          signingAtMs, shared ? SHARED_ENVELOPE_VERSION : VERSION
         );
         if (barrierValidated instanceof Response) return barrierValidated;
         this.sweepExpiredReservations(signingAtMs);
         if (releasable) {
           return this.createReservedTransfer(request, mailboxId, env, sender, payloadHash, storageProfile, s3, signingAtMs);
         }
-        if (this.deletingTransfers.has(env.transfer_id) || this.getReservedTransfer(env.transfer_id)) {
+        if (this.deletingTransfers.has(env.transfer_id) || this.getReservedTransfer(env.transfer_id) ||
+            this.getSharedReceipt(env.transfer_id)) {
           return jsonErr(409, "already_exists");
         }
         const existingTransfer = this.getTransfer(env.transfer_id);
         if (existingTransfer) {
+          if (shared) return this.sharedUploadResponse(mailboxId, existingTransfer);
           if (
             existingTransfer.direct_pending !== 1 ||
             this.chunkOperations.has(env.transfer_id) ||
@@ -1416,7 +1874,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
           });
         }
 
-        if (this.activeTransferCount() >= this.maxTransfers) return jsonErr(429, "mailbox_full");
+        if (!shared && this.activeTransferCount() >= this.maxTransfers) return jsonErr(429, "mailbox_full");
 
         const cloudSubject = request.headers.get("X-Internal-Cloud-Subject")?.trim() || null;
         const authorityEpochHeader = request.headers.get("X-Internal-Authority-Epoch")?.trim() || null;
@@ -1686,15 +2144,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
               storageProfile
             );
             markReservationCommittedSql();
-            const notificationId = this.ctx.storage.sql.exec<{ notification_id: string }>(
-              `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
-               VALUES (?, ?, ?, ?)
-               RETURNING notification_id`,
-              crypto.randomUUID().replaceAll("-", ""),
-              env.transfer_id,
-              committedAtMs + NOTIFICATION_RETRY_MS,
-              NOTIFICATION_RETRY_MS
-            ).toArray()[0]?.notification_id;
+            const notificationId = this.recordNotification(env.transfer_id, committedAtMs);
             const announcedEvt = this.recordEvent({
               event: "transfer_announced",
               transfer_id: env.transfer_id,
@@ -1818,15 +2268,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
               env.transfer_id,
               inlineCt
             );
-            const notificationId = this.ctx.storage.sql.exec<{ notification_id: string }>(
-              `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
-               VALUES (?, ?, ?, ?)
-               RETURNING notification_id`,
-              crypto.randomUUID().replaceAll("-", ""),
-              env.transfer_id,
-              committedAtMs + NOTIFICATION_RETRY_MS,
-              NOTIFICATION_RETRY_MS
-            ).toArray()[0]?.notification_id;
+            const notificationId = this.recordNotification(env.transfer_id, committedAtMs);
             markReservationCommittedSql();
             const evt = this.recordEvent({
               event: "transfer_announced",
@@ -1892,7 +2334,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         });
         await this.scheduleNextAlarm();
 
-        this.broadcastEvent(this.recordEvent({
+        if (!shared) this.broadcastEvent(this.recordEvent({
           event: "transfer_announced",
           transfer_id: env.transfer_id,
           envelope: env,
@@ -1906,7 +2348,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
           max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
           upload_mode: "presigned",
           upload_urls: uploadUrls,
-          ...(allowsUploadFallback(request) && { relay_upload_fallback: true }),
+          ...(!shared && allowsUploadFallback(request) && { relay_upload_fallback: true }),
         });
       });
 
@@ -2030,15 +2472,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         this.saveChunkState(transferId, updatedB64, { "0": snapshot });
         this.ctx.storage.sql.exec("UPDATE transfers_v2 SET direct_pending = 0 WHERE transfer_id = ?", transferId);
         this.clearFallbackCleanup(directKey);
-        const notificationId = this.ctx.storage.sql.exec<{ notification_id: string }>(
-          `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
-           VALUES (?, ?, ?, ?)
-           RETURNING notification_id`,
-          crypto.randomUUID().replaceAll("-", ""),
-          transferId,
-          committedAtMs + NOTIFICATION_RETRY_MS,
-          NOTIFICATION_RETRY_MS
-        ).toArray()[0]?.notification_id;
+        const notificationId = this.recordNotification(transferId, committedAtMs);
         const announcedEvt = this.recordEvent({
           event: "transfer_announced",
           transfer_id: transferId,
@@ -2229,6 +2663,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
     const tr = this.getTransfer(transferId);
     if (!tr || tr.expires_at_ms <= Date.now()) return jsonErr(404, "not_found");
+    if (this.getSharedReceipt(transferId)) return jsonErr(409, "shared_receipt");
     if (tr.sender_hash !== sender.token_hash) return jsonErr(403, "forbidden");
     if (index >= tr.total_chunks) return jsonErr(400, "invalid_chunk_index");
     if (isInlineChunkMeta(readChunkSizes(tr)[index])) return jsonErr(409, "conflict");
@@ -2324,11 +2759,12 @@ export class MailboxDurableObject extends DurableObject<Env> {
     request: Request,
     mailboxId: string,
     transferId: string,
-    index: number
+    index: number,
+    sharedSender?: SenderRow
   ): Promise<Response> {
     const tok = this.bearerToken(request);
     if (!tok) return jsonErr(401, "unauthorized");
-    const sender = await this.authorizeSender(tok);
+    const sender = sharedSender ?? await this.authorizeSender(tok);
     if (!sender) return jsonErr(403, "forbidden");
 
     const nowMs = Date.now();
@@ -2336,6 +2772,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
     const tr = this.getTransfer(transferId);
     if (!tr) return jsonErr(404, "not_found");
+    if (this.getSharedReceipt(transferId)) return jsonErr(409, "shared_receipt");
     if (tr.sender_hash !== sender.token_hash) return jsonErr(403, "forbidden");
     if (index < 0 || index >= tr.total_chunks) return jsonErr(400, "invalid_chunk_index");
     if (isInlineChunkMeta(readChunkSizes(tr)[index])) return jsonErr(409, "conflict");
@@ -2357,11 +2794,12 @@ export class MailboxDurableObject extends DurableObject<Env> {
     request: Request,
     mailboxId: string,
     transferId: string,
-    index: number
+    index: number,
+    sharedSender?: SenderRow
   ): Promise<Response> {
     const tok = this.bearerToken(request);
     if (!tok) return jsonErr(401, "unauthorized");
-    const sender = await this.authorizeSender(tok);
+    const sender = sharedSender ?? await this.authorizeSender(tok);
     if (!sender) return jsonErr(403, "forbidden");
 
     const nowMs = Date.now();
@@ -2369,10 +2807,15 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
     const tr = this.getTransfer(transferId);
     if (!tr) return jsonErr(404, "not_found");
+    if (this.getSharedReceipt(transferId)) return jsonErr(409, "shared_receipt");
     if (tr.sender_hash !== sender.token_hash) return jsonErr(403, "forbidden");
     if (index < 0 || index >= tr.total_chunks) return jsonErr(400, "invalid_chunk_index");
     if (isInlineChunkMeta(readChunkSizes(tr)[index])) return jsonErr(409, "conflict");
 
+    const sharedBitmap = sharedSender && decodeBitmap(tr.available_b64, tr.total_chunks);
+    if (sharedBitmap && hasBit(sharedBitmap, index)) {
+      return new Response(null, { status: 204 });
+    }
     const reserved = this.getReservedTransfer(transferId);
     if (reserved?.committed_bytes) return new Response(null, { status: 204 });
     const profile = parseStorageProfile(tr.storage_profile);
@@ -2420,7 +2863,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }
 
       // A fallback key already holds the verified bytes and has no public PUT grant.
-      const snapshotKey = reserved && !fallback ? `${key}/committed/${crypto.randomUUID()}` : undefined;
+      const snapshotKey = (reserved || sharedSender) && !fallback ? `${key}/committed/${crypto.randomUUID()}` : undefined;
       if (snapshotKey) {
         this.queueObjectCleanup(snapshotKey, profile,
           Date.now() + FALLBACK_CLEANUP_RETRY_MS, Date.now() + FALLBACK_CLEANUP_WINDOW_MS);
@@ -2472,6 +2915,14 @@ export class MailboxDurableObject extends DurableObject<Env> {
         const wasUnavailable = !bm.some((byte) => byte !== 0);
         setBit(bm, index);
         const updatedB64 = encodeBitmap(bm);
+        if (sharedSender) {
+          this.ctx.storage.transactionSync(() => {
+            this.saveChunkState(transferId, updatedB64, sizes);
+            if (snapshotKey) this.clearFallbackCleanup(snapshotKey);
+          });
+          this.ctx.waitUntil(s3.deleteObject(uploadKey).catch(() => undefined));
+          return new Response(null, { status: 204 });
+        }
         const { evt, notificationId } = this.ctx.storage.transactionSync(() => {
           this.saveChunkState(transferId, updatedB64, sizes);
           if (reserved) {
@@ -2481,19 +2932,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
             );
             if (snapshotKey) this.clearFallbackCleanup(snapshotKey);
           }
-          const notificationId = this.ctx.storage.sql.exec<{ notification_id: string }>(
-            `INSERT INTO notifications (notification_id, transfer_id, next_attempt_ms, retry_delay_ms)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT(transfer_id) DO UPDATE
-               SET next_attempt_ms = excluded.next_attempt_ms, retry_delay_ms = excluded.retry_delay_ms
-               WHERE ? AND notifications.next_attempt_ms IS NOT NULL
-             RETURNING notification_id`,
-            crypto.randomUUID().replaceAll("-", ""),
-            transferId,
-            committedAtMs + NOTIFICATION_RETRY_MS,
-            NOTIFICATION_RETRY_MS,
-            wasUnavailable ? 1 : 0
-          ).toArray()[0]?.notification_id;
+          const notificationId = this.recordNotification(transferId, committedAtMs, wasUnavailable);
           const evt = this.recordEvent({
             event: "chunk_ready",
             transfer_id: transferId,
