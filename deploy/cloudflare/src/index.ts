@@ -784,7 +784,14 @@ export default {
       if (url.pathname === "/_internal/registration" || url.pathname === "/_internal/registration/state") {
         return await handleNodeRegistration(request, env, url.pathname.endsWith("/state"));
       }
-      const useOfficialNode = Boolean(env.RELAY_MANAGEMENT_KEY?.trim());
+      const registration = env.RELAY_MANAGEMENT_KEY?.trim()
+        ? await getNodeRegistry(env).getAdmissionState()
+        : null;
+      const legacyBootstrap = registration?.awaitingFirstState === true &&
+        env.RELAY_ALLOW_LEGACY_BOOTSTRAP === "true" &&
+        url.origin === env.RELAY_ORIGIN &&
+        Boolean(env.CLOUD_VERIFY_URL?.trim() && env.CLOUD_VERIFY_SECRET?.trim());
+      const useOfficialNode = registration !== null && !legacyBootstrap;
       if (useOfficialNode && url.pathname.startsWith("/_internal/")) {
         return Response.json({ error: "not_found" }, { status: 404 });
       }
@@ -824,7 +831,7 @@ export default {
         );
       }
 
-      const node = useOfficialNode ? await getNodeRegistry(env).getNode() : null;
+      const node = useOfficialNode ? registration.node : null;
       if (useOfficialNode && (!node || (!node.enabled && !node.draining) || node.origin !== url.origin)) {
         return Response.json({ error: "relay_unavailable" }, { status: 503, headers: { "Retry-After": "5" } });
       }

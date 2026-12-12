@@ -166,6 +166,7 @@
       ],
       "vars": {
         "RELAY_ORIGIN": "https://relay.uniclipboard.app",
+        "RELAY_ALLOW_LEGACY_BOOTSTRAP": "true",
         "CLOUD_VERIFY_URL": "https://cloud.uniclipboard.app/api/relay/v2/keys/verify",
         "CLOUD_VERIFY_CACHE_TTL_SEC": "60",
         "S3_ENDPOINT": "https://10bd9b12698da3c8aa30ff9ebfa81c71.r2.cloudflarestorage.com",

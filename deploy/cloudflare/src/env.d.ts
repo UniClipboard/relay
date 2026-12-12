@@ -6,6 +6,7 @@
 interface Env {
   RELAY_ACCESS_KEY?: string;
   RELAY_MANAGEMENT_KEY?: string;
+  RELAY_ALLOW_LEGACY_BOOTSTRAP?: string;
   RELAY_ORIGIN?: string;
   RELAY_ALLOWED_PUBKEYS?: string;
 

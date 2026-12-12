@@ -49,12 +49,15 @@ function encryptionContext(node: NodeRegistration): Uint8Array<ArrayBuffer> {
 
 export class NodeRegistrationDurableObject extends DurableObject<Env> {
   private node: OfficialRelayNode | null = null;
+  private awaitingFirstState = true;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       const stored = await ctx.storage.get<StoredNode>(REGISTRATION_KEY);
       if (!stored) return;
+      // A lifecycle revision prevents legacy admission even when decryption fails.
+      this.awaitingFirstState = stored.revision === 0;
       try {
         const credential = await crypto.subtle.decrypt(
           { name: "AES-GCM", iv: stored.iv, additionalData: encryptionContext(stored) },
@@ -81,6 +84,10 @@ export class NodeRegistrationDurableObject extends DurableObject<Env> {
 
   getNode(): OfficialRelayNode | null {
     return this.node;
+  }
+
+  getAdmissionState() {
+    return { node: this.node, awaitingFirstState: this.awaitingFirstState };
   }
 
   async register(requested: NodeRegistration & { node_credential: string }): Promise<boolean> {
@@ -112,6 +119,7 @@ export class NodeRegistrationDurableObject extends DurableObject<Env> {
       if (revision < stored.revision) return true;
       if (revision === stored.revision) return enabled === stored.enabled && draining === stored.draining;
       await this.ctx.storage.put(REGISTRATION_KEY, { ...stored, enabled, draining, revision });
+      this.awaitingFirstState = false;
       this.node = { ...this.node, enabled, draining, revision };
       return true;
     });

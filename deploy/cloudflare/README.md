@@ -120,6 +120,12 @@ origin, and node bearer credential. The Worker protects the persisted
 credential with the management key. Keep that key with the node configuration.
 Enable the registered node in Cloud after the handshake succeeds.
 
+The existing global deployment sets `RELAY_ALLOW_LEGACY_BOOTSTRAP=true`.
+Its canonical origin continues to use legacy Cloud admission until the first
+confirmed lifecycle update. This requires the existing Cloud verification
+URL and secret. Once a revision is recorded, the node follows its registered
+state across Worker restarts and credential decryption failures.
+
 The registered Worker uses the node bearer and `X-Relay-Node-Id` when authenticating
 device credentials and manual keys against Cloud. Positive decisions expire
 within the configured cache TTL, five minutes, or the credential expiry,
