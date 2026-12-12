@@ -57,6 +57,9 @@ jobs:
       contents: read
       packages: write
     uses: ./.github/workflows/deploy-cn.yml
+    secrets:
+      RELAY_CN_SSH_KEY: ${{ secrets.RELAY_CN_SSH_KEY }}
+      RELAY_CN_SSH_KNOWN_HOSTS: ${{ secrets.RELAY_CN_SSH_KNOWN_HOSTS }}
 
   deploy-production:
     name: Deploy production Cloudflare Worker

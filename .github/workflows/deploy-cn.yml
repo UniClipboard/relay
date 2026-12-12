@@ -2,6 +2,11 @@ name: Publish and Deploy China Relay
 
 on:
   workflow_call:
+    secrets:
+      RELAY_CN_SSH_KEY:
+        required: true
+      RELAY_CN_SSH_KNOWN_HOSTS:
+        required: true
 
 jobs:
   publish:
