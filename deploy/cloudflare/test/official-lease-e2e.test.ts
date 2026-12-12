@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, expect, it, vi } from "vitest";
 import vector from "../../../vectors/hybrid-relay-v1.json";
 import {
@@ -219,3 +219,91 @@ it("provisions a regional node, pins ambiguous quota paths, and drains an existi
   expect((await ownerCall("/transfers", "GET")).status).toBe(200);
   expect((await ownerCall(`/transfers/${first.transfer_id}/ack`, "POST")).status).toBe(204);
 }, 20_000);
+
+
+it("keeps legacy admission during global registration and closes it after the first lifecycle update", async () => {
+  const registry = getNodeRegistry(env);
+  await runInDurableObject(registry, async (_instance, state) => {
+    await state.storage.delete("registration");
+  });
+  await evictDurableObject(registry);
+  await runInDurableObject(registry, (instance) => {
+    (instance as unknown as { env: Env }).env.RELAY_MANAGEMENT_KEY = MANAGEMENT;
+  });
+
+  const legacySecret = "test-legacy-cloud-verify-secret";
+  const verify = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    expect(request.url).toBe(`${CLOUD}/api/relay/v2/keys/verify`);
+    expect(await request.json()).toEqual({ key_hash: await tokenHashHex(ACCESS) });
+    const nodeId = request.headers.get("X-Relay-Node-Id");
+    expect(request.headers.get("Authorization")).toBe(`Bearer ${nodeId ? CREDENTIAL : legacySecret}`);
+    return Response.json({ allowed: true, subject: SUBJECT });
+  });
+  const workerEnv = {
+    ...env,
+    RELAY_ORIGIN: ORIGIN,
+    RELAY_MANAGEMENT_KEY: MANAGEMENT,
+    RELAY_ALLOW_LEGACY_BOOTSTRAP: "true",
+    CLOUD_VERIFY_URL: `${CLOUD}/api/relay/v2/keys/verify`,
+    CLOUD_VERIFY_SECRET: legacySecret,
+    CLOUD_VERIFY_SERVICE: { fetch: verify } as unknown as Fetcher,
+  };
+  const manage = (path: string, body: object) => worker.fetch(new Request(
+    `${ORIGIN}/_internal/registration${path}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${MANAGEMENT}` },
+      body: JSON.stringify(body),
+    }
+  ), workerEnv);
+  const registration = { node_id: NODE, cloud_url: CLOUD, node_credential: CREDENTIAL, origin: ORIGIN };
+  const setState = (revision: number, enabled: boolean) =>
+    manage("/state", { node_id: NODE, enabled, draining: false, revision });
+
+  const { publicKey, privateKey } = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]) as CryptoKeyPair;
+  const publicBytes = new Uint8Array(await crypto.subtle.exportKey("raw", publicKey) as ArrayBuffer);
+  const ownerList = async (origin = ORIGIN, bindings = workerEnv) => {
+    const mailbox = await deriveMailboxId(origin, publicBytes);
+    const path = `/v1/relay/mailboxes/${mailbox}/transfers`;
+    const time = String(Math.floor(Date.now() / 1000));
+    const nonce = crypto.randomUUID();
+    const auth = ownerAuthPayload(origin, "GET", path, time, nonce, await sha256(new Uint8Array()))!;
+    const payload = concatBytes(utf8Bytes("unic/relay-auth/v1\0"), auth);
+    const signature = new Uint8Array(await crypto.subtle.sign("Ed25519", privateKey, payload));
+    return worker.fetch(new Request(origin + path, {
+      headers: {
+        "X-Unic-Relay-Key": ACCESS,
+        "X-Unic-PubKey": base64UrlEncode(publicBytes),
+        "X-Unic-Timestamp": time,
+        "X-Unic-Nonce": nonce,
+        "X-Unic-Sig": base64UrlEncode(signature),
+      },
+    }), bindings);
+  };
+
+  expect((await ownerList(ORIGIN, { ...workerEnv, RELAY_ALLOW_LEGACY_BOOTSTRAP: "false" })).status, "flag disabled").toBe(503);
+  expect((await ownerList("https://other.relay.example")).status, "non-canonical origin").toBe(503);
+  expect((await ownerList()).status, "before registration").toBe(200);
+  expect(await (await manage("", registration)).json()).toEqual({ registered: true });
+  expect((await ownerList()).status, "provisioned with no lifecycle revision").toBe(200);
+  expect(await (await setState(1, true)).json()).toEqual({ updated: true });
+  expect((await ownerList()).status, "enabled").toBe(200);
+  const verifiedNodeIds = () => verify.mock.calls.map(([input, init]) =>
+    new Request(input, init).headers.get("X-Relay-Node-Id"));
+  expect(verifiedNodeIds()).toEqual([null, null, NODE]);
+
+  await runInDurableObject(registry, async (_instance, state) => {
+    const stored = await state.storage.get<Record<string, unknown>>("registration");
+    await state.storage.put("registration", { ...stored, credential: new ArrayBuffer(0) });
+  });
+  await evictDurableObject(registry);
+  expect((await ownerList()).status, "credential unreadable after restart").toBe(503);
+  await runInDurableObject(registry, (instance) => {
+    (instance as unknown as { env: Env }).env.RELAY_MANAGEMENT_KEY = MANAGEMENT;
+  });
+  expect(await (await manage("", registration)).json()).toEqual({ registered: true });
+  expect((await ownerList()).status, "credential restored").toBe(200);
+  expect(await (await setState(2, false)).json()).toEqual({ updated: true });
+  expect((await ownerList()).status, "node disabled").toBe(503);
+  expect(verifiedNodeIds()).toEqual([null, null, NODE, NODE]);
+});
