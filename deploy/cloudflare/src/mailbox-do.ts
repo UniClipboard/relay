@@ -49,10 +49,12 @@ import {
 import {
   MAX_SHARED_RECIPIENTS,
   sameSharedPayload,
+  SHARED_CANCEL_HEADER,
   SHARED_ENVELOPE_VERSION,
   type SharedBatchRow,
   type SharedDelivery,
   type SharedDeliveryRow,
+  type SharedRejection,
   sharedEnvelope,
   sharedObjectScope,
   validSharedDelivery,
@@ -62,6 +64,8 @@ const MAX_SHARED_MANIFEST_BYTES = MAX_SHARED_RECIPIENTS * MAX_ENVELOPE_JSON_BYTE
 const SHARED_PENDING = 0;
 const SHARED_ACCEPTED = 1;
 const SHARED_REJECTED = 2;
+const SHARED_RETRY_MS = 1_000;
+const MAX_SHARED_RETRY_MS = 15_000;
 const DEFAULT_MAX_TRANSFER_BYTES = 25 * 1024 * 1024;
 const DEFAULT_TTL_SEC = 600;
 const DEFAULT_MAX_TTL_SEC = 1800;
@@ -124,6 +128,13 @@ type SharedReceiptRow = {
   expires_at_ms: number;
 };
 type SharedCreate = { sender: SenderRow; payloadHash: string };
+type SharedRetry = {
+  transfer_id: string;
+  next_attempt_ms: number | null;
+  retry_delay_ms: number;
+};
+type SharedPublishJob = SharedRetry & { account_max: number };
+type SharedJobTable = "shared_publish_jobs" | "shared_release_jobs";
 
 type CommittedChunk = { size: number; key: string; etag: string; fallback?: true };
 type FallbackChunk = { size: number; key: string; fallback: true; staged_etag?: string };
@@ -221,7 +232,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
   private readonly deletingTransfers = new Set<string>();
   private readonly fallbackWrites = new Set<string>();
   private fallbackUploadBytes = 0;
+  private readonly sharedCreates = new Set<string>();
   private readonly sharedPublishes = new Set<string>();
+  private readonly sharedReleases = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -337,6 +350,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         token_hash TEXT NOT NULL,
         envelope_json TEXT NOT NULL,
         outcome INTEGER NOT NULL,
+        rejection_reason TEXT,
         released INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (transfer_id, mailbox_id)
       );
@@ -346,9 +360,36 @@ export class MailboxDurableObject extends DurableObject<Env> {
         manifest_hash TEXT NOT NULL,
         expires_at_ms INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS shared_publish_jobs (
+        transfer_id TEXT PRIMARY KEY REFERENCES shared_batches (transfer_id) ON DELETE CASCADE,
+        account_max INTEGER NOT NULL,
+        next_attempt_ms INTEGER NOT NULL,
+        retry_delay_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS shared_release_jobs (
+        transfer_id TEXT PRIMARY KEY REFERENCES shared_receipts (transfer_id) ON DELETE CASCADE,
+        next_attempt_ms INTEGER,
+        retry_delay_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS shared_cancellations (
+        sender_hash TEXT NOT NULL,
+        transfer_id TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (sender_hash, transfer_id)
+      );
+      CREATE INDEX IF NOT EXISTS shared_publish_due ON shared_publish_jobs (next_attempt_ms);
+      CREATE INDEX IF NOT EXISTS shared_release_due ON shared_release_jobs (next_attempt_ms);
+      CREATE INDEX IF NOT EXISTS shared_cancel_expiry ON shared_cancellations (expires_at_ms);
       CREATE INDEX IF NOT EXISTS shared_batch_expiry ON shared_batches (expires_at_ms);
       CREATE INDEX IF NOT EXISTS shared_receipt_expiry ON shared_receipts (expires_at_ms);
     `);
+
+    const deliveryCols = this.ctx.storage.sql.exec<{ name: string }>(
+      "PRAGMA table_info(shared_deliveries)"
+    ).toArray();
+    if (!deliveryCols.some((column) => column.name === "rejection_reason")) {
+      this.ctx.storage.sql.exec("ALTER TABLE shared_deliveries ADD COLUMN rejection_reason TEXT");
+    }
 
     const cols = this.ctx.storage.sql
       .exec<{ name: string }>("PRAGMA table_info(transfers_v2)")
@@ -409,12 +450,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const id = transfer.transfer_id;
     const receipt = this.getSharedReceipt(id);
     if (receipt) {
-      // Keep the receipt tombstone through expiry to make publish replay harmless.
-      this.ctx.storage.sql.exec("DELETE FROM transfers_v2 WHERE transfer_id = ?", id);
-      if (mailboxId) {
-        this.ctx.waitUntil(this.mailboxStub(receipt.scope)
-          .releaseSharedReceipt(id, mailboxId, receipt.manifest_hash).catch(() => undefined));
-      }
+      this.ctx.storage.transactionSync(() => this.queueSharedReceiptRelease(id, receipt, Date.now()));
+      if (mailboxId) await this.kickSharedReleases(mailboxId, [id]);
       return true;
     }
     const shared = this.getSharedBatch(id);
@@ -593,6 +630,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
         rc: number | null;
         sb: number | null;
         sr: number | null;
+        sp: number | null;
+        sl: number | null;
+        sc: number | null;
       }>(
         `SELECT
            (SELECT MIN(expires_at_ms) FROM transfers_v2) AS t,
@@ -605,10 +645,13 @@ export class MailboxDurableObject extends DurableObject<Env> {
              ELSE expires_at_ms END) FROM reserved_transfers) AS rt,
            (SELECT MIN(expires_at_ms) FROM reserved_cancellations) AS rc,
            (SELECT MIN(expires_at_ms) FROM shared_batches) AS sb,
-           (SELECT MIN(expires_at_ms) FROM shared_receipts) AS sr`
+           (SELECT MIN(expires_at_ms) FROM shared_receipts) AS sr,
+           (SELECT MIN(next_attempt_ms) FROM shared_publish_jobs) AS sp,
+           (SELECT MIN(next_attempt_ms) FROM shared_release_jobs) AS sl,
+           (SELECT MIN(expires_at_ms) FROM shared_cancellations) AS sc`
       )
       .one();
-    for (const v of [row.t, row.n, row.f, row.r, row.rt, row.rc, row.sb, row.sr]) {
+    for (const v of [row.t, row.n, row.f, row.r, row.rt, row.rc, row.sb, row.sr, row.sp, row.sl, row.sc]) {
       if (v !== null) candidates.push(v);
     }
     if (this.notificationWebSockets().length > 0) {
@@ -670,6 +713,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
   }
 
   private sweepExpiredSharedState(nowMs: number): void {
+    this.ctx.storage.sql.exec("DELETE FROM shared_cancellations WHERE expires_at_ms <= ?", nowMs);
     this.ctx.storage.sql.exec(
       `DELETE FROM shared_batches WHERE expires_at_ms <= ?
        AND NOT EXISTS (SELECT 1 FROM transfers_v2 t WHERE t.transfer_id = shared_batches.transfer_id)`, nowMs
@@ -873,7 +917,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
         });
       }
     }
-    const expiredCleanup = this.sweepExpired(this.getMailboxId(), nowMs);
+    const mailboxId = this.getMailboxId();
+    const expiredCleanup = this.sweepExpired(mailboxId, nowMs);
     const dueQuota = this.ctx.storage.sql.exec<{ transfer_id: string }>(
       "SELECT transfer_id FROM reserved_transfers WHERE next_attempt_ms <= ? ORDER BY next_attempt_ms LIMIT 32",
       nowMs
@@ -881,6 +926,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     await Promise.all([
       expiredCleanup,
       this.reconcileFallbackCleanup(nowMs),
+      ...(mailboxId ? this.resumeSharedWork(mailboxId, nowMs) : []),
       ...dueQuota.map(({ transfer_id }) => this.flushReservedQuota(transfer_id)),
     ]);
     await this.scheduleNextAlarm();
@@ -1268,12 +1314,17 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const authErr = await this.verifyOwner(request, mailboxId, body);
     if (authErr) return authErr;
 
-    this.ctx.storage.sql.exec("DELETE FROM senders WHERE token_hash = ?", tokenHash);
-    const shared = this.ctx.storage.sql.exec<TransferRow>(
-      `SELECT t.* FROM transfers_v2 t JOIN shared_receipts s USING (transfer_id)
-       WHERE t.sender_hash = ?`, tokenHash
-    ).toArray();
-    for (const receipt of shared) await this.deleteStoredTransfer(mailboxId, receipt);
+    const ids = this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM senders WHERE token_hash = ?", tokenHash);
+      const receipts = this.ctx.storage.sql.exec<SharedReceiptRow & { transfer_id: string }>(
+        `SELECT s.* FROM shared_receipts s JOIN transfers_v2 t USING (transfer_id)
+         WHERE t.sender_hash = ?`, tokenHash
+      ).toArray();
+      const now = Date.now();
+      for (const receipt of receipts) this.queueSharedReceiptRelease(receipt.transfer_id, receipt, now);
+      return receipts.map((receipt) => receipt.transfer_id);
+    });
+    await this.kickSharedReleases(mailboxId, ids);
     return new Response(null, { status: 204 });
   }
 
@@ -1364,7 +1415,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       return jsonErr(400, "invalid_shared_manifest");
     }
 
-    const candidates: SharedDeliveryRow[] = [];
+    const candidates: Omit<SharedDeliveryRow, "rejection_reason">[] = [];
     for (const delivery of deliveries) {
       const env = sharedEnvelope(delivery.envelope);
       const valid = this.validateEnvelope(env, this.maxTransferBytes, now, SHARED_ENVELOPE_VERSION);
@@ -1384,44 +1435,59 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (candidates[0].token_hash !== senderHash) return jsonErr(403, "forbidden");
     candidates.sort((a, b) => a.mailbox_id.localeCompare(b.mailbox_id));
     const manifestHash = bytesToHex(await sha256(utf8Bytes(JSON.stringify(candidates))));
+    const transferId = primary.transfer_id;
+    if (this.sharedCreates.has(transferId)) return jsonErr(503, "shared_create_pending");
+    this.sharedCreates.add(transferId);
+    try {
+      return await this.createSharedBatch(request, scope, primary, candidates, senderHash, manifestHash, validated.expiresAtMs);
+    } finally {
+      this.sharedCreates.delete(transferId);
+    }
+  }
+
+  private async createSharedBatch(
+    request: Request, scope: string, primary: Envelope, candidates: Omit<SharedDeliveryRow, "rejection_reason">[],
+    senderHash: string, manifestHash: string, expiresAtMs: number
+  ): Promise<Response> {
     const account = this.sharedAccount(request);
     const transferId = primary.transfer_id;
-
+    const now = Date.now();
     this.setMailboxId(scope);
     this.sweepExpired(scope, now);
-    let batch = this.getSharedBatch(transferId);
+    const batch = this.getSharedBatch(transferId);
     let maxBytes = this.maxTransferBytes;
     if (!batch) {
       const rawMax = request.headers.get("X-Internal-Max-Transfer-Bytes");
       const allowed = await Promise.all(candidates.map((candidate) => this.mailboxStub(candidate.mailbox_id)
         .sharedSenderMax(candidate.token_hash, rawMax)));
-      // Payload control is bound to the initial bearer hash and sending account.
-      // The anchor is a routing choice and may have lost its own delivery authorization.
+      // The anchor is a routing choice and may have lost its delivery authorization.
       maxBytes = Math.max(...allowed);
       if (maxBytes === 0) return jsonErr(403, "forbidden");
       if (primary.total_ciphertext_bytes > maxBytes) return jsonErr(413, "payload_too_large");
 
-      batch = this.getSharedBatch(transferId);
-      if (!batch) {
-        const count = this.ctx.storage.sql.exec<{ n: number }>(
-          `SELECT COUNT(*) AS n FROM shared_batches b WHERE b.account_id = ? AND b.expires_at_ms > ?
-           AND (b.published = 0 OR EXISTS (SELECT 1 FROM transfers_v2 t WHERE t.transfer_id = b.transfer_id))`,
-          account, now
-        ).one().n;
-        if (count >= this.maxTransfers) return jsonErr(429, "mailbox_full");
-        this.ctx.storage.transactionSync(() => {
+      const count = this.ctx.storage.sql.exec<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM shared_batches b WHERE b.account_id = ? AND b.expires_at_ms > ?
+         AND (b.published = 0 OR EXISTS (SELECT 1 FROM transfers_v2 t WHERE t.transfer_id = b.transfer_id))`,
+        account, now
+      ).one().n;
+      if (count >= this.maxTransfers) return jsonErr(429, "mailbox_full");
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO shared_batches (transfer_id, manifest_hash, anchor_sender_hash, account_id, expires_at_ms)
+           VALUES (?, ?, ?, ?, ?)`, transferId, manifestHash, senderHash, account, expiresAtMs
+        );
+        candidates.forEach((candidate, index) => {
+          const limit = allowed[index];
+          const rejection = limit === 0 ? "forbidden" : limit < primary.total_ciphertext_bytes ? "payload_too_large" : null;
           this.ctx.storage.sql.exec(
-            `INSERT INTO shared_batches (transfer_id, manifest_hash, anchor_sender_hash, account_id, expires_at_ms)
-             VALUES (?, ?, ?, ?, ?)`, transferId, manifestHash, senderHash, account, validated.expiresAtMs
-          );
-          candidates.forEach((candidate, index) => this.ctx.storage.sql.exec(
-            `INSERT INTO shared_deliveries (transfer_id, mailbox_id, recipient_id, token_hash, envelope_json, outcome)
-             VALUES (?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO shared_deliveries
+              (transfer_id, mailbox_id, recipient_id, token_hash, envelope_json, outcome, rejection_reason)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
             transferId, candidate.mailbox_id, candidate.recipient_id, candidate.token_hash, candidate.envelope_json,
-            allowed[index] >= primary.total_ciphertext_bytes ? SHARED_PENDING : SHARED_REJECTED
-          ));
+            rejection ? SHARED_REJECTED : SHARED_PENDING, rejection
+          );
         });
-      }
+      });
     }
     if (batch && (batch.manifest_hash !== manifestHash || batch.account_id !== account ||
         batch.anchor_sender_hash !== senderHash)) return jsonErr(409, "already_exists");
@@ -1441,10 +1507,24 @@ export class MailboxDurableObject extends DurableObject<Env> {
     headers.set("Content-Type", "application/json");
     headers.delete("Content-Length");
     const create = new Request(request.url, { method: "POST", headers, body: JSON.stringify(primary) });
-    return this.handleCreateTransfer(create, scope, false, {
+    const response = await this.handleCreateTransfer(create, scope, false, {
       sender: { token_hash: senderHash, max_bytes: maxBytes },
       payloadHash: manifestHash,
     });
+    const storageUnavailable = response.status === 503 &&
+      (await response.clone().json<{ error?: string }>().catch(() => ({ error: undefined }))).error === "s3_not_configured";
+    if (storageUnavailable || [400, 401, 403, 413, 429].includes(response.status)) {
+      // The request is serialized per ID. Keep the manifest whenever the ledger or payload
+      // may already exist. An earlier uncertain quota attempt keeps its reservation row.
+      this.ctx.storage.sql.exec(
+        `DELETE FROM shared_batches WHERE transfer_id = ? AND manifest_hash = ? AND exclusion_json IS NULL
+         AND NOT EXISTS (SELECT 1 FROM transfer_reservations r WHERE r.transfer_id = shared_batches.transfer_id)
+         AND NOT EXISTS (SELECT 1 FROM transfers_v2 t WHERE t.transfer_id = shared_batches.transfer_id)`,
+        transferId, manifestHash
+      );
+      await this.scheduleNextAlarm();
+    }
+    return response;
   }
 
   async sharedSenderMax(tokenHash: string, accountMax: string | null): Promise<number> {
@@ -1497,7 +1577,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       return jsonErr(409, "shared_publish_conflict");
     }
     if (latest.published) return this.sharedResult(id);
-    if (this.sharedPublishes.has(id)) return jsonErr(503, "shared_publish_pending");
+    if (this.sharedPublishes.has(id)) return this.sharedResult(id, true);
 
     const transfer = this.getTransfer(id);
     if (!transfer || transfer.expires_at_ms <= Date.now() || this.deletingTransfers.has(id)) {
@@ -1515,61 +1595,128 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }
     }
 
-    this.ctx.storage.sql.exec("UPDATE shared_batches SET exclusion_json = ? WHERE transfer_id = ?", exclusionJson, id);
+    const accountMax = this.effectiveSenderMaxBytes(
+      { token_hash: latest.anchor_sender_hash, max_bytes: this.maxTransferBytes },
+      request.headers.get("X-Internal-Max-Transfer-Bytes")
+    );
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("UPDATE shared_batches SET exclusion_json = ? WHERE transfer_id = ?", exclusionJson, id);
+      this.ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO shared_publish_jobs VALUES (?, ?, ?, ?)",
+        id, accountMax, Date.now(), SHARED_RETRY_MS
+      );
+    });
+    await this.resumeSharedPublish(scope, id).catch(() => undefined);
+    return this.sharedResult(id, !this.getSharedBatch(id)?.published);
+  }
+
+  private resumeSharedWork(mailboxId: string, nowMs: number): Promise<void>[] {
+    const duePublishes = this.dueSharedJobs("shared_publish_jobs", nowMs);
+    const dueReleases = this.dueSharedJobs("shared_release_jobs", nowMs);
+    return [
+      ...duePublishes.map((job) => this.resumeSharedPublish(mailboxId, job.transfer_id, nowMs)),
+      ...dueReleases.map((job) => this.flushSharedReceiptRelease(mailboxId, job.transfer_id, nowMs)),
+    ];
+  }
+
+  private dueSharedJobs(table: SharedJobTable, nowMs: number): SharedRetry[] {
+    return this.ctx.storage.sql.exec<SharedRetry>(
+      `SELECT transfer_id, next_attempt_ms, retry_delay_ms FROM ${table}
+       WHERE next_attempt_ms <= ? ORDER BY next_attempt_ms LIMIT 8`, nowMs
+    ).toArray();
+  }
+
+  private deferSharedJob(table: SharedJobTable, id: string, expiresAtMs: number, delay: number, nextDelay: number): void {
+    this.ctx.storage.sql.exec(
+      `UPDATE ${table} SET next_attempt_ms = ?, retry_delay_ms = ? WHERE transfer_id = ?`,
+      Math.min(Date.now() + delay, expiresAtMs), nextDelay, id
+    );
+  }
+
+  private async resumeSharedPublish(scope: string, id: string, alarmAt?: number): Promise<void> {
+    const job = this.ctx.storage.sql.exec<SharedPublishJob>(
+      "SELECT * FROM shared_publish_jobs WHERE transfer_id = ?", id
+    ).toArray()[0];
+    const batch = this.getSharedBatch(id);
+    const transfer = this.getTransfer(id);
+    if (!job || !batch?.exclusion_json || batch.published || !transfer ||
+        transfer.expires_at_ms <= Date.now()) return;
+    if (this.sharedPublishes.has(id)) {
+      if (alarmAt !== undefined && (job.next_attempt_ms ?? Infinity) <= alarmAt) {
+        this.deferSharedJob("shared_publish_jobs", id, transfer.expires_at_ms, SHARED_RETRY_MS, job.retry_delay_ms);
+      }
+      return;
+    }
+
+    const excluded = new Set(JSON.parse(batch.exclusion_json) as string[]);
     this.sharedPublishes.add(id);
     try {
-      return await this.publishSharedDeliveries(request, scope, batch, deliveries, transfer, exclude);
+      this.deferSharedJob("shared_publish_jobs", id, transfer.expires_at_ms, job.retry_delay_ms,
+        Math.min(job.retry_delay_ms * 2, MAX_SHARED_RETRY_MS));
+      // Arm the next durable attempt before any mailbox RPC can fail or time out.
+      await this.scheduleNextAlarm();
+      const deliveries = this.sharedDeliveries(id).filter((delivery) => delivery.outcome === SHARED_PENDING);
+      await Promise.allSettled(deliveries.map(async (delivery) => {
+        const result = excluded.has(delivery.recipient_id) ? "excluded" :
+          await this.mailboxStub(delivery.mailbox_id).publishSharedReceipt(
+            delivery.mailbox_id, scope, batch.manifest_hash, delivery, transfer, job.account_max
+          );
+        this.ctx.storage.sql.exec(
+          `UPDATE shared_deliveries SET outcome = ?, rejection_reason = ?
+           WHERE transfer_id = ? AND mailbox_id = ? AND outcome = ?`,
+          result === "accepted" ? SHARED_ACCEPTED : SHARED_REJECTED,
+          result === "accepted" ? null : result, id, delivery.mailbox_id, SHARED_PENDING
+        );
+      }));
+      if (this.sharedDeliveries(id).some((delivery) => delivery.outcome === SHARED_PENDING)) return;
+
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec("UPDATE shared_batches SET published = 1 WHERE transfer_id = ?", id);
+        this.ctx.storage.sql.exec("DELETE FROM shared_publish_jobs WHERE transfer_id = ?", id);
+      });
+      await this.releaseSharedPayloadIfComplete(id, scope);
     } finally {
       this.sharedPublishes.delete(id);
+      await this.scheduleNextAlarm();
     }
   }
 
-  private async publishSharedDeliveries(
-    request: Request, scope: string, batch: SharedBatchRow, deliveries: SharedDeliveryRow[],
-    transfer: TransferRow, exclude: string[]
-  ): Promise<Response> {
-    const id = batch.transfer_id;
-    const completed = await Promise.allSettled(
-      deliveries.filter((delivery) => delivery.outcome === SHARED_PENDING).map(async (delivery) => {
-        const accepted = !exclude.includes(delivery.recipient_id) &&
-          await this.mailboxStub(delivery.mailbox_id).publishSharedReceipt(
-            delivery.mailbox_id, scope, batch.manifest_hash, delivery, transfer,
-            request.headers.get("X-Internal-Max-Transfer-Bytes")
-          );
-        this.ctx.storage.sql.exec(
-          "UPDATE shared_deliveries SET outcome = ? WHERE transfer_id = ? AND mailbox_id = ? AND outcome = ?",
-          accepted ? SHARED_ACCEPTED : SHARED_REJECTED, id, delivery.mailbox_id, SHARED_PENDING
-        );
-      })
-    );
-    if (completed.some((result) => result.status === "rejected")) return jsonErr(503, "shared_publish_pending");
-    this.ctx.storage.sql.exec("UPDATE shared_batches SET published = 1 WHERE transfer_id = ?", id);
-    await this.releaseSharedPayloadIfComplete(id, scope);
-    return this.sharedResult(id);
-  }
-
-  private sharedResult(id: string): Response {
+  private sharedResult(id: string, pending = false): Response {
+    const deliveries = this.sharedDeliveries(id);
     return Response.json({
-      delivered: this.sharedDeliveries(id)
-        .filter((delivery) => delivery.outcome === SHARED_ACCEPTED)
+      delivered: deliveries.filter((delivery) => delivery.outcome === SHARED_ACCEPTED)
         .map((delivery) => delivery.recipient_id),
-    });
+      rejected: Object.fromEntries(deliveries
+        .filter((delivery) => delivery.outcome === SHARED_REJECTED && delivery.rejection_reason !== null)
+        .map((delivery) => [delivery.recipient_id, delivery.rejection_reason])),
+      ...(pending ? { error: "shared_publish_pending" } : {}),
+    }, { status: pending ? 503 : 200 });
   }
 
   async publishSharedReceipt(
     mailboxId: string, scope: string, manifestHash: string,
-    delivery: SharedDeliveryRow, transfer: TransferRow, accountMax: string | null
-  ): Promise<boolean> {
+    delivery: SharedDeliveryRow, transfer: TransferRow, accountMax: number
+  ): Promise<"accepted" | SharedRejection> {
     const id = transfer.transfer_id;
     const now = Date.now();
-    if (now >= transfer.expires_at_ms) return false;
+    if (now >= transfer.expires_at_ms) return "expired";
     const receipt = this.getSharedReceipt(id);
-    if (receipt) return receipt.scope === scope && receipt.manifest_hash === manifestHash;
+    if (receipt) {
+      if (receipt.scope !== scope || receipt.manifest_hash !== manifestHash) return "already_exists";
+      await this.scheduleNextAlarm();
+      return "accepted";
+    }
+    if (this.hasSharedCancellation(delivery.token_hash, id, now)) return "excluded";
     const sender = this.readSender(delivery.token_hash);
-    if (!sender || transfer.total_ciphertext_bytes > this.effectiveSenderMaxBytes(sender, accountMax) ||
-        this.getTransfer(id) || this.getReservedTransfer(id) || this.deletingTransfers.has(id) ||
-        this.ctx.storage.sql.exec("SELECT 1 FROM transfer_reservations WHERE transfer_id = ?", id).toArray().length > 0 ||
-        this.activeTransferCount() >= this.maxTransfers) return false;
+    if (!sender) return "forbidden";
+    if (transfer.total_ciphertext_bytes > Math.min(sender.max_bytes, this.maxTransferBytes, accountMax)) {
+      return "payload_too_large";
+    }
+    if (this.getTransfer(id) || this.getReservedTransfer(id) || this.deletingTransfers.has(id) ||
+        this.ctx.storage.sql.exec("SELECT 1 FROM transfer_reservations WHERE transfer_id = ?", id).toArray().length > 0) {
+      return "already_exists";
+    }
+    if (this.activeTransferCount() >= this.maxTransfers) return "mailbox_full";
 
     this.setMailboxId(mailboxId);
     const envelope = JSON.parse(delivery.envelope_json) as Envelope;
@@ -1596,6 +1743,86 @@ export class MailboxDurableObject extends DurableObject<Env> {
       return { event, notificationId };
     });
     this.broadcastEvent(event, undefined, notificationId ? { notification_id: notificationId, envelope } : undefined);
+    await this.scheduleNextAlarm();
+    return "accepted";
+  }
+
+  private queueSharedReceiptRelease(id: string, receipt: SharedReceiptRow, nowMs: number): void {
+    // Keep the receipt tombstone through expiry to make publish replay harmless.
+    this.ctx.storage.sql.exec("DELETE FROM transfers_v2 WHERE transfer_id = ?", id);
+    if (receipt.expires_at_ms > nowMs) {
+      this.ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO shared_release_jobs VALUES (?, ?, ?)", id, nowMs, SHARED_RETRY_MS
+      );
+    }
+  }
+
+  private async kickSharedReleases(mailboxId: string, ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    await this.scheduleNextAlarm();
+    this.ctx.waitUntil(Promise.allSettled(ids.map((id) => this.flushSharedReceiptRelease(mailboxId, id))));
+  }
+
+  private async repairSharedRelease(mailboxId: string, id: string): Promise<boolean> {
+    const receipt = this.getSharedReceipt(id);
+    if (!receipt) return false;
+    this.ctx.storage.transactionSync(() => this.queueSharedReceiptRelease(id, receipt, Date.now()));
+    await this.kickSharedReleases(mailboxId, [id]);
+    return true;
+  }
+
+  private async flushSharedReceiptRelease(mailboxId: string, id: string, alarmAt?: number): Promise<void> {
+    const receipt = this.getSharedReceipt(id);
+    const job = this.ctx.storage.sql.exec<SharedRetry>(
+      "SELECT * FROM shared_release_jobs WHERE transfer_id = ?", id
+    ).toArray()[0];
+    if (!receipt || !job || job.next_attempt_ms === null || receipt.expires_at_ms <= Date.now()) return;
+    if (this.sharedReleases.has(id)) {
+      if (alarmAt !== undefined && job.next_attempt_ms <= alarmAt) {
+        this.deferSharedJob("shared_release_jobs", id, receipt.expires_at_ms, SHARED_RETRY_MS, job.retry_delay_ms);
+      }
+      return;
+    }
+
+    this.sharedReleases.add(id);
+    try {
+      this.deferSharedJob("shared_release_jobs", id, receipt.expires_at_ms, job.retry_delay_ms,
+        Math.min(job.retry_delay_ms * 2, MAX_SHARED_RETRY_MS));
+      await this.scheduleNextAlarm();
+      try {
+        await this.mailboxStub(receipt.scope).releaseSharedReceipt(id, mailboxId, receipt.manifest_hash);
+      } catch {
+        // The alarm retries this durable local release even when the sender is no longer running.
+        return;
+      }
+      this.ctx.storage.sql.exec(
+        "UPDATE shared_release_jobs SET next_attempt_ms = NULL WHERE transfer_id = ?", id
+      );
+    } finally {
+      this.sharedReleases.delete(id);
+      await this.scheduleNextAlarm();
+    }
+  }
+
+  private hasSharedCancellation(senderHash: string, transferId: string, nowMs: number): boolean {
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM shared_cancellations WHERE sender_hash = ? AND transfer_id = ? AND expires_at_ms > ?",
+      senderHash, transferId, nowMs
+    ).toArray().length > 0;
+  }
+
+  private async recordSharedCancellation(senderHash: string, transferId: string): Promise<boolean> {
+    const nowMs = Date.now();
+    this.ctx.storage.sql.exec("DELETE FROM shared_cancellations WHERE expires_at_ms <= ?", nowMs);
+    if (this.hasSharedCancellation(senderHash, transferId, nowMs)) return true;
+    const { total, sender } = this.ctx.storage.sql.exec<{ total: number; sender: number }>(
+      "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE sender_hash = ?) AS sender FROM shared_cancellations",
+      senderHash
+    ).one();
+    if (sender >= MAX_PRE_CANCELS_PER_SENDER || total >= MAX_PRE_CANCELS_PER_MAILBOX) return false;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO shared_cancellations VALUES (?, ?, ?)", senderHash, transferId, nowMs + this.maxTtlMs
+    );
     await this.scheduleNextAlarm();
     return true;
   }
@@ -1990,6 +2217,16 @@ export class MailboxDurableObject extends DurableObject<Env> {
               result = { reserved: false, status: 503, error: "quota_unavailable", retry_after_sec: 5 };
             }
             if (!result.reserved || result.month_start_ms === undefined) {
+              if (shared && !existingRes && (
+                result.status === 401 && result.error === "unauthorized" ||
+                result.status === 413 && result.error === "payload_too_large" ||
+                result.status === 429 && result.error === "monthly_quota_exceeded"
+              )) {
+                this.ctx.storage.sql.exec(
+                  "DELETE FROM transfer_reservations WHERE transfer_id = ? AND reservation_id = ? AND status = 'reserving'",
+                  env.transfer_id, reservationId
+                );
+              }
               await this.scheduleNextAlarm();
               return quotaFailure(result);
             }
@@ -2013,7 +2250,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
             if (!reserveRes.reserved) {
               // Only clear intent on definite uncharged rejections (429/413/403); keep 409/401/503/unknown.
-              if (reserveRes.status === 429 || reserveRes.status === 413 || reserveRes.status === 403) {
+              if ((!shared || !existingRes) &&
+                  (reserveRes.status === 429 || reserveRes.status === 413 || reserveRes.status === 403)) {
                 this.ctx.storage.sql.exec(
                   "DELETE FROM transfer_reservations WHERE transfer_id = ? AND status = 'reserving'",
                   env.transfer_id
@@ -2043,7 +2281,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
               reservationId
             );
             if (!cloudRes.ok) {
-              if (cloudRes.clearIntent) {
+              if (cloudRes.clearIntent && (!shared || !existingRes)) {
                 this.ctx.storage.sql.exec(
                   "DELETE FROM transfer_reservations WHERE transfer_id = ? AND status = 'reserving'",
                   env.transfer_id
@@ -3065,6 +3303,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
       finished = await this.deleteStoredTransfer(mailboxId, transfer, reserved);
     } else if (reserved) {
       finished = await this.cancelReservedIntent(reserved, Date.now());
+    } else {
+      await this.repairSharedRelease(mailboxId, transferId);
     }
     if (transfer || reserved) await this.scheduleNextAlarm();
     if (!finished) return jsonErr(503, "quota_unavailable");
@@ -3091,6 +3331,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
   private async handleDeleteTransfer(request: Request, mailboxId: string, transferId: string): Promise<Response> {
     const reservationCancel = request.headers.get(RESERVATION_CANCEL_HEADER) === "1";
+    const rawSharedCancel = request.headers.get(SHARED_CANCEL_HEADER);
+    const sharedCancel = rawSharedCancel === "1";
+    if (rawSharedCancel !== null && (!sharedCancel || reservationCancel)) return jsonErr(400, "invalid_shared_cancel");
     const tok = this.bearerToken(request);
     let senderHash: string | undefined;
     if (tok) {
@@ -3098,7 +3341,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       if (!sender) return jsonErr(403, "forbidden");
       senderHash = sender.token_hash;
     } else {
-      if (reservationCancel) return jsonErr(401, "unauthorized");
+      if (reservationCancel || sharedCancel) return jsonErr(401, "unauthorized");
       const authErr = await this.verifyOwner(request, mailboxId, new Uint8Array(0));
       if (authErr) return authErr;
     }
@@ -3107,6 +3350,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const reserved = this.getReservedTransfer(transferId);
     if (senderHash && ((transfer && transfer.sender_hash !== senderHash) ||
         (reserved && reserved.sender_hash !== senderHash))) return jsonErr(403, "forbidden");
+    const sharedReceipt = (sharedCancel || !transfer) && this.getSharedReceipt(transferId);
+    if (sharedCancel && (reserved || transfer && !sharedReceipt)) return jsonErr(409, "not_shared_transfer");
     if (reservationCancel && senderHash && !reserved) {
       if (transfer) return jsonErr(409, "not_reserved_transfer");
       return this.recordReservationCancellation(senderHash, transferId);
@@ -3116,9 +3361,15 @@ export class MailboxDurableObject extends DurableObject<Env> {
       finished = await this.deleteStoredTransfer(mailboxId, transfer, reserved);
     } else if (reserved) {
       finished = await this.cancelReservedIntent(reserved, Date.now());
+    } else if (sharedReceipt) {
+      await this.repairSharedRelease(mailboxId, transferId);
+    } else if (sharedCancel && senderHash && !await this.recordSharedCancellation(senderHash, transferId)) {
+      return jsonErr(503, "shared_cancel_limit");
     }
     if (transfer || reserved) await this.scheduleNextAlarm();
-    const headers = reservationCancel ? { [RESERVATION_CANCEL_HEADER]: "1" } : undefined;
+    const headers = new Headers();
+    if (reservationCancel) headers.set(RESERVATION_CANCEL_HEADER, "1");
+    if (sharedCancel) headers.set(SHARED_CANCEL_HEADER, "1");
     return finished ? new Response(null, { status: 204, headers }) : jsonErr(503, "quota_unavailable");
   }
 
