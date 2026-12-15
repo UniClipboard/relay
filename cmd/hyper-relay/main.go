@@ -61,6 +61,9 @@ func main() {
 	if n, ok := parseEnvInt("HYPER_MAX_TRANSFERS"); ok && n > 0 {
 		cfg.MaxTransfersPerMailbox = n
 	}
+	if n, ok := parseEnvInt64("HYPER_MAX_GLOBAL_INLINE_BYTES"); ok && n > 0 {
+		cfg.MaxGlobalInlineBytes = n
+	}
 	if d, ok := parseEnvDuration("HYPER_DEFAULT_TTL"); ok && d > 0 {
 		cfg.DefaultTTL = d
 	}
