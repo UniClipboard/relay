@@ -6,11 +6,13 @@
 // It supports any S3-compatible provider including Tencent Cloud COS,
 // Cloudflare R2, AWS S3, Aliyun OSS, MinIO, and Backblaze B2 for:
 //   - Generating short-lived Presigned PUT / GET URLs (direct client transfer)
+//   - Server-side PutObject for single-RTT direct uploads
 //   - Server-side HeadObject verification (existence & exact Content-Length)
 //   - Server-side DeleteObject cleanup on ACK, DELETE, and TTL expiry
 package s3store
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -47,6 +49,33 @@ var (
 	ErrInsecureSecretFile = errors.New("s3store: secret file must be readable only by owner (0600 or stricter)")
 )
 
+// StatusError is returned when the S3-compatible endpoint responds with a non-2xx HTTP status.
+type StatusError struct {
+	Op         string
+	StatusCode int
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("s3store: %s failed with status %d", e.Op, e.StatusCode)
+}
+
+// IsTransient reports whether the HTTP status code represents a transient failure
+// (5xx, 408 Request Timeout, or 429 Too Many Requests).
+func (e *StatusError) IsTransient() bool {
+	return e.StatusCode >= 500 || e.StatusCode == http.StatusRequestTimeout || e.StatusCode == http.StatusTooManyRequests
+}
+
+// IsPermanentError reports whether err is a permanent 4xx S3 rejection
+// (400..499 excluding 408 Request Timeout and 429 Too Many Requests).
+// Network errors, timeouts, 5xx, 408, and 429 return false.
+func IsPermanentError(err error) bool {
+	var se *StatusError
+	if errors.As(err, &se) {
+		return se.StatusCode >= 400 && se.StatusCode < 500 && !se.IsTransient()
+	}
+	return false
+}
+
 // ObjectMeta holds object metadata returned by HeadObject.
 type ObjectMeta struct {
 	Size int64
@@ -67,6 +96,7 @@ type Store interface {
 	ObjectKey(mailboxID, transferID string, index int) string
 	PresignPut(key string, ttl time.Duration, now time.Time) (PresignedURL, error)
 	PresignGet(key string, ttl time.Duration, now time.Time) (PresignedURL, error)
+	PutObject(ctx context.Context, key string, body []byte) (ObjectMeta, error)
 	HeadObject(ctx context.Context, key string) (ObjectMeta, error)
 	DeleteObject(ctx context.Context, key string) error
 	DeleteTransfer(ctx context.Context, mailboxID, transferID string, indices []int) error
@@ -281,9 +311,32 @@ func (c *Client) presign(method, key string, ttl time.Duration, now time.Time) (
 	}, nil
 }
 
+// PutObject uploads a ciphertext chunk directly to S3/COS/R2 using SigV4.
+func (c *Client) PutObject(ctx context.Context, key string, body []byte) (ObjectMeta, error) {
+	req, err := c.newSignedRequest(ctx, http.MethodPut, key, body, "application/octet-stream")
+	if err != nil {
+		return ObjectMeta{}, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return ObjectMeta{}, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ObjectMeta{}, &StatusError{Op: "put object", StatusCode: resp.StatusCode}
+	}
+	return ObjectMeta{
+		Size: int64(len(body)),
+		ETag: strings.Trim(resp.Header.Get("ETag"), `"`),
+	}, nil
+}
+
 // HeadObject verifies an uploaded chunk exists in S3/COS/R2 and returns its size and ETag.
 func (c *Client) HeadObject(ctx context.Context, key string) (ObjectMeta, error) {
-	req, err := c.newSignedRequest(ctx, http.MethodHead, key)
+	req, err := c.newSignedRequest(ctx, http.MethodHead, key, nil, "")
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -299,7 +352,7 @@ func (c *Client) HeadObject(ctx context.Context, key string) (ObjectMeta, error)
 		return ObjectMeta{}, ErrObjectNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ObjectMeta{}, fmt.Errorf("s3store: head object failed with status %d", resp.StatusCode)
+		return ObjectMeta{}, &StatusError{Op: "head object", StatusCode: resp.StatusCode}
 	}
 	size := resp.ContentLength
 	if size < 0 {
@@ -317,7 +370,7 @@ func (c *Client) HeadObject(ctx context.Context, key string) (ObjectMeta, error)
 
 // DeleteObject deletes a single chunk object from S3/COS/R2 (idempotent on 404).
 func (c *Client) DeleteObject(ctx context.Context, key string) error {
-	req, err := c.newSignedRequest(ctx, http.MethodDelete, key)
+	req, err := c.newSignedRequest(ctx, http.MethodDelete, key, nil, "")
 	if err != nil {
 		return err
 	}
@@ -332,7 +385,7 @@ func (c *Client) DeleteObject(ctx context.Context, key string) error {
 	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
 		return nil
 	}
-	return fmt.Errorf("s3store: delete object failed with status %d", resp.StatusCode)
+	return &StatusError{Op: "delete object", StatusCode: resp.StatusCode}
 }
 
 // DeleteTransfer deletes all given chunk indices for a transfer (best-effort across all indices).
@@ -346,7 +399,7 @@ func (c *Client) DeleteTransfer(ctx context.Context, mailboxID, transferID strin
 	return firstErr
 }
 
-func (c *Client) newSignedRequest(ctx context.Context, method, key string) (*http.Request, error) {
+func (c *Client) newSignedRequest(ctx context.Context, method, key string, body []byte, contentType string) (*http.Request, error) {
 	utcNow := c.now().UTC()
 	amzDate := utcNow.Format("20060102T150405Z")
 	dateStamp := utcNow.Format("20060102")
@@ -355,15 +408,28 @@ func (c *Client) newSignedRequest(ctx context.Context, method, key string) (*htt
 	host, canonicalURI, scheme := c.objectAddress(c.endpoint, key)
 	targetURL := fmt.Sprintf("%s://%s%s", scheme, host, canonicalURI)
 
-	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
+	payloadHash := emptyPayloadSHA256
+	var bodyReader io.Reader
+	if len(body) > 0 {
+		payloadHash = sha256Hex(body)
+		bodyReader = bytes.NewReader(body)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
 	if err != nil {
 		return nil, err
 	}
+	if len(body) > 0 {
+		req.ContentLength = int64(len(body))
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
 	req.Host = host
 	req.Header.Set("X-Amz-Date", amzDate)
-	req.Header.Set("X-Amz-Content-Sha256", emptyPayloadSHA256)
+	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
 
-	canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", host, emptyPayloadSHA256, amzDate)
+	canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", host, payloadHash, amzDate)
 	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
 	canonicalRequest := strings.Join([]string{
 		method,
@@ -371,7 +437,7 @@ func (c *Client) newSignedRequest(ctx context.Context, method, key string) (*htt
 		"",
 		canonicalHeaders,
 		signedHeaders,
-		emptyPayloadSHA256,
+		payloadHash,
 	}, "\n")
 
 	stringToSign := strings.Join([]string{

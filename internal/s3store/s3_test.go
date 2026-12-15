@@ -202,3 +202,85 @@ func TestHeadPutGetDeleteRoundTripAgainstMockS3(t *testing.T) {
 		t.Fatalf("expected ErrObjectNotFound after delete, got %v", err)
 	}
 }
+
+func TestPutObjectAndErrorClassification(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		nextStatus = http.StatusOK
+		gotBody    []byte
+		gotHash    string
+		gotCT      string
+	)
+
+	mockS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		status := nextStatus
+		gotBody = body
+		gotHash = r.Header.Get("X-Amz-Content-Sha256")
+		gotCT = r.Header.Get("Content-Type")
+		mu.Unlock()
+		if status >= 200 && status < 300 {
+			w.Header().Set("ETag", `"put-etag"`)
+		}
+		w.WriteHeader(status)
+	}))
+	defer mockS3.Close()
+
+	client, err := New(Config{
+		Endpoint:        mockS3.URL,
+		Region:          "us-east-1",
+		Bucket:          "test-bucket",
+		AccessKeyID:     "test-ak",
+		SecretAccessKey: "test-sk",
+		ForcePathStyle:  true,
+		HTTPClient:      mockS3.Client(),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	key := client.ObjectKey("f5jtnxzhp7egc7qi5s7b6xc6745vzblw", "0123456789abcdef0123456789abcdef", 0)
+	payload := []byte("direct-upload-ciphertext")
+	meta, err := client.PutObject(context.Background(), key, payload)
+	if err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	if meta.Size != int64(len(payload)) || meta.ETag != "put-etag" {
+		t.Fatalf("unexpected PutObject meta: %+v", meta)
+	}
+	mu.Lock()
+	if !bytes.Equal(gotBody, payload) || gotHash != sha256Hex(payload) || gotCT != "application/octet-stream" {
+		t.Fatalf("unexpected PUT request: len=%d hash=%s ct=%s", len(gotBody), gotHash, gotCT)
+	}
+	mu.Unlock()
+
+	for _, tc := range []struct {
+		status    int
+		permanent bool
+	}{
+		{http.StatusBadRequest, true},
+		{http.StatusForbidden, true},
+		{http.StatusNotFound, true},
+		{http.StatusRequestTimeout, false},
+		{http.StatusTooManyRequests, false},
+		{http.StatusInternalServerError, false},
+		{http.StatusBadGateway, false},
+		{http.StatusServiceUnavailable, false},
+	} {
+		mu.Lock()
+		nextStatus = tc.status
+		mu.Unlock()
+		_, err := client.PutObject(context.Background(), key, payload)
+		if err == nil {
+			t.Fatalf("status %d: expected error", tc.status)
+		}
+		if got := IsPermanentError(err); got != tc.permanent {
+			t.Fatalf("status %d: IsPermanentError=%v, want %v (err=%v)", tc.status, got, tc.permanent, err)
+		}
+	}
+}

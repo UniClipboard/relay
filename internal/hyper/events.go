@@ -4,13 +4,17 @@ package hyper
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -22,24 +26,68 @@ const (
 )
 
 type eventSubscriber struct {
+	id              string
+	inline          bool
 	ch              chan SSEEvent
 	done            chan struct{}
+	closeOnce       sync.Once
 	closeOnOverflow bool
+}
+
+func (sub *eventSubscriber) close() {
+	sub.closeOnce.Do(func() {
+		close(sub.done)
+	})
+}
+
+func newSubscriptionID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func validSubscriptionID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for _, r := range id {
+		if r <= 0x1f || r == 0x7f || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, mailboxID string) {
 	if code, err := s.verifyOwner(r, mailboxID, nil); err != nil {
-		writeErr(w, code, "unauthorized")
+		writeErr(w, code, ownerAuthErrCode(code))
 		return
 	}
 
 	upgrade := strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
-	sub, backlog := s.subscribeEvents(mailboxID, r.Header.Get("Last-Event-ID"), upgrade)
+	supportsInline := r.URL.Query().Get("inline") == "1"
+	lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if lastEventID == "" {
+		lastEventID = strings.TrimSpace(r.URL.Query().Get("last_event_id"))
+	}
+
+	sub, backlog, err := s.subscribeEvents(mailboxID, lastEventID, upgrade, supportsInline)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
 	if sub == nil {
 		writeErr(w, http.StatusServiceUnavailable, "closing")
 		return
 	}
 	defer s.unsubscribeEvents(mailboxID, sub)
+
+	w.Header().Set("Cache-Control", "no-store")
+	if sub.id != "" {
+		w.Header().Set(SubscriptionIDHeader, sub.id)
+	}
 
 	if upgrade {
 		s.streamWebSocket(w, r, sub, backlog)
@@ -48,16 +96,63 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, mailboxID 
 	s.streamSSE(w, r, sub, backlog)
 }
 
-func (s *Server) subscribeEvents(mailboxID, lastEventID string, closeOnOverflow bool) (*eventSubscriber, []SSEEvent) {
+func (s *Server) handleDeleteEvents(w http.ResponseWriter, r *http.Request, mailboxID string) {
+	body, err := readLimited(r.Body, 1024)
+	if err != nil {
+		writeErr(w, http.StatusRequestEntityTooLarge, "body_too_large")
+		return
+	}
+	if code, err := s.verifyOwner(r, mailboxID, body); err != nil {
+		writeErr(w, code, ownerAuthErrCode(code))
+		return
+	}
+
+	var parsed any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	obj, ok := parsed.(map[string]any)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid_subscription_id")
+		return
+	}
+	subID, ok := obj["subscription_id"].(string)
+	if !ok || !validSubscriptionID(subID) {
+		writeErr(w, http.StatusBadRequest, "invalid_subscription_id")
+		return
+	}
+
+	s.mu.Lock()
+	if mb := s.mailboxes[mailboxID]; mb != nil {
+		for sub := range mb.subs {
+			if sub.id == subID {
+				delete(mb.subs, sub)
+				sub.close()
+			}
+		}
+	}
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) subscribeEvents(mailboxID, lastEventID string, closeOnOverflow, supportsInline bool) (*eventSubscriber, []SSEEvent, error) {
 	afterID, err := strconv.ParseUint(strings.TrimSpace(lastEventID), 10, 64)
 	if err != nil {
 		afterID = 0
+	}
+	var subID string
+	if supportsInline {
+		subID, err = newSubscriptionID()
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil, nil
+		return nil, nil, nil
 	}
 	mb := s.mailboxLocked(mailboxID, true)
 	var backlog []SSEEvent
@@ -71,12 +166,14 @@ func (s *Server) subscribeEvents(mailboxID, lastEventID string, closeOnOverflow 
 	// Register while holding the history lock so a concurrently published event
 	// is present in either backlog or the live channel.
 	sub := &eventSubscriber{
+		id:              subID,
+		inline:          supportsInline,
 		ch:              make(chan SSEEvent, 64),
 		done:            make(chan struct{}),
 		closeOnOverflow: closeOnOverflow,
 	}
 	mb.subs[sub] = struct{}{}
-	return sub, backlog
+	return sub, backlog, nil
 }
 
 func (s *Server) unsubscribeEvents(mailboxID string, sub *eventSubscriber) {
@@ -94,7 +191,7 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, sub *eventSub
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, ": connected\n\n")
@@ -168,6 +265,7 @@ func (s *Server) streamWebSocket(w http.ResponseWriter, r *http.Request, sub *ev
 	writeEvent := func(ev SSEEvent) error {
 		select {
 		case <-sub.done:
+			_ = conn.Close(websocket.StatusNormalClosure, "unsubscribed")
 			return io.EOF
 		default:
 		}
@@ -188,6 +286,7 @@ func (s *Server) streamWebSocket(w http.ResponseWriter, r *http.Request, sub *ev
 		case <-ctx.Done():
 			return
 		case <-sub.done:
+			_ = conn.Close(websocket.StatusNormalClosure, "unsubscribed")
 			return
 		case ev := <-sub.ch:
 			if err := writeEvent(ev); err != nil {

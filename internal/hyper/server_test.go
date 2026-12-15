@@ -126,7 +126,7 @@ func newMockS3(t *testing.T) *mockS3Harness {
 	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPut:
-			if r.URL.Query().Get("X-Amz-Signature") == "" {
+			if r.URL.Query().Get("X-Amz-Signature") == "" && !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
