@@ -127,6 +127,7 @@ type SharedCreate = { sender: SenderRow; payloadHash: string };
 
 type CommittedChunk = { size: number; key: string; etag: string; fallback?: true };
 type FallbackChunk = { size: number; key: string; fallback: true; staged_etag?: string };
+type InlineFallback = "receiver_unknown" | "legacy_subscriber" | "mailbox_full" | "pending_retry";
 type InlineChunkMeta = { size: number; inline: true };
 type ChunkSizes = Record<string, number | CommittedChunk | FallbackChunk | InlineChunkMeta>;
 type FallbackCleanupRow = { object_key: string; storage_profile: string; deadline_ms: number };
@@ -552,14 +553,22 @@ export class MailboxDurableObject extends DurableObject<Env> {
     }
   }
 
-  private canDeliverInlineNow(): boolean {
+  private inlineFallbackReason(bytes: number): InlineFallback | undefined {
     const sockets = this.activeWebSockets();
-    if (sockets.length === 0) return false;
+    if (sockets.length === 0) {
+      // Unknown and legacy receivers require a presigned download on reconnect.
+      if (!this.ctx.storage.sql.exec("SELECT 1 FROM meta WHERE k = 'inline_receiver'").toArray().length) {
+        return "receiver_unknown";
+      }
+    }
     for (const ws of sockets) {
       const att = ws.deserializeAttachment() as WsAttachment | null;
-      if (!att?.inline) return false;
+      if (!att?.inline) return "legacy_subscriber";
     }
-    return true;
+    const used = this.ctx.storage.sql
+      .exec<{ u: number }>("SELECT COALESCE(SUM(LENGTH(ciphertext)), 0) AS u FROM inline_chunks")
+      .one().u;
+    return used + bytes > MAX_MAILBOX_INLINE_BYTES ? "mailbox_full" : undefined;
   }
 
   private get presignTtlSec(): number {
@@ -1026,11 +1035,12 @@ export class MailboxDurableObject extends DurableObject<Env> {
     evt: RelayEvent,
     downloadGrant?: DownloadGrant,
     notification?: Pick<RelayEvent, "notification_id" | "envelope">,
-    inlineChunkB64?: string
+    inlineChunk?: Uint8Array
   ): void {
     const sockets = this.activeWebSockets();
     if (sockets.length === 0) return;
 
+    const inlineChunkB64 = inlineChunk ? base64UrlEncode(inlineChunk) : undefined;
     // Only connections that passed owner authentication receive live frames.
     const liveEvent: RelayEvent = downloadGrant && downloadGrant.expires_at_ms > Date.now()
       ? { ...evt, download_grant: downloadGrant }
@@ -1648,7 +1658,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       let env: Envelope;
       let inlineCt: Uint8Array | null = null;
       let directCt: Uint8Array | null = null;
-      let directDigest: Uint8Array | null = null;
+      let frameDigest: Uint8Array | null = null;
       let edgeDirect: { key: string; size: number; etag: string } | null = null;
       if (isEdgeUploadedDirect) {
         const body = await readLimited(request.body, MAX_ENVELOPE_JSON_BYTES + 4096);
@@ -1743,15 +1753,25 @@ export class MailboxDurableObject extends DurableObject<Env> {
         if (!expectedHash || !timingSafeEqualBytes(actualHash, expectedHash)) {
           return jsonErr(400, "chunk_hash_mismatch");
         }
-        if (directCt !== null) {
-          directDigest = actualHash;
-        }
+        frameDigest = actualHash;
+      }
+
+      // Reserve only the actual bytes for negotiated fallback. If busy, keep the
+      // existing presigned path without blocking inline or charging quota twice.
+      const inlineBytes = inlineCt?.byteLength ?? 0;
+      const acceptDirect = inlineBytes >= GCM_TAG_SIZE &&
+        request.headers.get("X-Unic-Relay-Accept-Direct") === "1" &&
+        inlineBytes <= FALLBACK_UPLOAD_BUDGET - this.fallbackUploadBytes;
+      if (acceptDirect) {
+        reservedDirectBudget = inlineBytes;
+        this.fallbackUploadBytes += reservedDirectBudget;
       }
 
       const envJson = JSON.stringify(env);
       const payloadHash = shared?.payloadHash ?? bytesToHex(await sha256(utf8Bytes(envJson)));
       this.sweepExpired(mailboxId, nowMs);
 
+      let inlineFallback: InlineFallback | undefined;
       type DirectUploadHandoff = {
         kind: "direct_upload";
         tr: TransferRow;
@@ -1789,7 +1809,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
             this.chunkOperations.has(env.transfer_id) ||
             existingTransfer.sender_hash !== currentSender.token_hash ||
             existingTransfer.envelope_json !== envJson ||
-            inlineCt !== null
+            (inlineCt !== null && !acceptDirect)
           ) {
             return jsonErr(409, "already_exists");
           }
@@ -1827,7 +1847,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
           const existingS3 = this.getS3ClientForProfile(existingProfile);
           if (!existingS3) return jsonErr(503, "s3_not_configured");
 
-          if (directCt !== null) {
+          if (directCt !== null || acceptDirect) {
+            if (acceptDirect) inlineFallback = "pending_retry";
             const startedAtMs = Date.now();
             const directKey = `${existingS3.objectKey(mailboxId, env.transfer_id, 0)}/direct/${crypto.randomUUID()}`;
             this.queueObjectCleanup(
@@ -2182,9 +2203,12 @@ export class MailboxDurableObject extends DurableObject<Env> {
           });
         }
 
+        // Check after quota admission. No await separates an inline decision from its SQLite commit.
+        if (inlineCt !== null) inlineFallback = this.inlineFallbackReason(inlineBytes);
+
         // Single-RTT edge direct upload: persist transfer metadata and cleanup guard inside the barrier,
         // then release the barrier before streaming ciphertext to R2/S3.
-        if (directCt !== null && directDigest !== null) {
+        if (directCt !== null || (acceptDirect && inlineFallback)) {
           const startedAtMs = Date.now();
           const availableB64 = encodeBitmap(newBitmap(1));
           const directKey = `${s3.objectKey(mailboxId, env.transfer_id, 0)}/direct/${crypto.randomUUID()}`;
@@ -2234,18 +2258,11 @@ export class MailboxDurableObject extends DurableObject<Env> {
           return { kind: "direct_upload", tr, directKey, operations, s3 };
         }
 
-        // Decide inline vs presigned only AFTER quota wait finishes, and re-verify at commit instant.
-        if (inlineCt !== null && inlineCt.byteLength <= MAX_INLINE_CIPHERTEXT_BYTES && this.canDeliverInlineNow()) {
+        if (inlineCt !== null && !inlineFallback) {
           const inlineBm = newBitmap(1);
           setBit(inlineBm, 0);
           const inlineAvailableB64 = encodeBitmap(inlineBm);
           const inlineResult = this.ctx.storage.transactionSync(() => {
-            if (!this.canDeliverInlineNow()) return null;
-            const usedInline = this.ctx.storage.sql
-              .exec<{ u: number }>("SELECT COALESCE(SUM(LENGTH(ciphertext)), 0) AS u FROM inline_chunks")
-              .one().u;
-            if (usedInline + inlineCt.byteLength > MAX_MAILBOX_INLINE_BYTES) return null;
-
             const committedAtMs = Date.now();
             this.ctx.storage.sql.exec(
               `INSERT INTO transfers_v2 (
@@ -2280,21 +2297,19 @@ export class MailboxDurableObject extends DurableObject<Env> {
             return { evt, notificationId };
           });
 
-          if (inlineResult) {
-            await this.scheduleNextAlarm();
-            this.broadcastEvent(
-              inlineResult.evt,
-              undefined,
-              inlineResult.notificationId ? { notification_id: inlineResult.notificationId, envelope: env } : undefined,
-              base64UrlEncode(inlineCt)
-            );
-            return Response.json({
-              transfer_id: env.transfer_id,
-              expires_at_ms: validated.expiresAtMs,
-              max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
-              upload_mode: "inline",
-            });
-          }
+          await this.scheduleNextAlarm();
+          this.broadcastEvent(
+            inlineResult.evt,
+            undefined,
+            inlineResult.notificationId ? { notification_id: inlineResult.notificationId, envelope: env } : undefined,
+            inlineCt
+          );
+          return Response.json({
+            transfer_id: env.transfer_id,
+            expires_at_ms: validated.expiresAtMs,
+            max_chunk_bytes: MAX_CHUNK_SIZE + GCM_TAG_SIZE,
+            upload_mode: "inline",
+          });
         }
 
         const presignAtMs = Date.now();
@@ -2360,12 +2375,13 @@ export class MailboxDurableObject extends DurableObject<Env> {
         request,
         mailboxId,
         env,
-        directCt!,
-        directDigest!,
+        frameCt!,
+        frameDigest!,
         barrierResult.s3,
         barrierResult.tr,
         barrierResult.directKey,
-        barrierResult.operations
+        barrierResult.operations,
+        inlineFallback
       );
     } finally {
       if (reservedDirectBudget > 0) {
@@ -2383,7 +2399,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
     s3: S3Client,
     tr: TransferRow,
     directKey: string,
-    operations: Map<number, Promise<void> | null>
+    operations: Map<number, Promise<void> | null>,
+    inlineFallback?: InlineFallback
   ): Promise<Response> {
     const transferId = tr.transfer_id;
     const isActive = () =>
@@ -2498,7 +2515,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
       );
       const notifCount = this.notificationWebSockets().length;
       if (notificationId) {
-        console.info({ relay_step: "notification_publish", subscriber_count: notifCount });
+        console.info({
+          relay_step: "notification_publish", subscriber_count: notifCount,
+          ...(inlineFallback && { inline_fallback: inlineFallback }),
+        });
       }
       if (notifCount > 0) await this.scheduleNextAlarm();
 
@@ -3223,6 +3243,12 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const [client, server] = Object.values(pair);
     const tags = subscriptionId ? [subscriptionId] : [];
     this.ctx.acceptWebSocket(server, tags);
+    // Only an authenticated owner subscription establishes offline capability.
+    if (supportsInline) {
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO meta (k, v) VALUES ('inline_receiver', '1')");
+    } else {
+      this.ctx.storage.sql.exec("DELETE FROM meta WHERE k = 'inline_receiver'");
+    }
     server.serializeAttachment({
       ...(subscriptionId ? { subId: subscriptionId } : {}),
       inline: supportsInline,
