@@ -39,6 +39,26 @@ require_current_main() {
   [[ $main == "$revision" ]] || fail 'This revision is no longer current on main.'
 }
 
+pull_image() {
+  local attempt status delay
+  for attempt in 1 2 3; do
+    echo "Pulling China Relay image (attempt $attempt/3)."
+    if timeout 600 docker pull "$image"; then
+      return 0
+    else
+      status=$?
+    fi
+    if (( attempt == 3 || status >= 125 )); then
+      echo "Image pull stopped (exit $status)." >&2
+      return "$status"
+    fi
+    delay=$((10 * attempt))
+    echo "Image pull failed (exit $status). Retrying in ${delay}s." >&2
+    sleep "$delay"
+    require_current_main
+  done
+}
+
 compose() {
   RELAY_CN_IMAGE="$1" RELAY_CN_PORT=8348 RELAY_CN_ORIGIN=https://relay.unic.z2blog.com \
     timeout 90 docker compose --env-file /dev/null --project-name "$project" --file compose.yaml "${@:2}"
@@ -87,7 +107,7 @@ else
   [[ -z $existing ]] || fail 'Record the current image in .env before the first managed deployment.'
 fi
 
-timeout 180 docker pull "$image"
+pull_image
 image_info=$(docker image inspect --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
 [[ $image_info =~ ^(sha256:[a-f0-9]{64})\ $revision$ ]] || fail 'The pulled image has an unexpected source revision.'
 image_id=${BASH_REMATCH[1]}

@@ -220,6 +220,14 @@ The managed deployment serializes changes with a GitHub job queue and a host
 before changing the service. Each check requests a fresh ref from the GitHub
 REST API without credentials. A timeout, rate limit, unexpected response, or
 commit mismatch stops deployment and leaves the running service in place.
+
+Each pull of the published digest has a 600-second timeout. On a timeout or
+ordinary pull failure, the host retries twice, waiting 10 seconds and then
+20 seconds. It checks the current main commit again before each retry.
+Cancellation and command execution errors stop the loop. Exhausting the
+attempts leaves the running service and image selection unchanged. The China
+deployment job allows 50 minutes including lock acquisition and rollback.
+
 The script verifies the OCI source commit label, then
 checks the running container's digest reference and image ID. It checks both
 loopback and public health for exactly the `cn` profile before atomically
