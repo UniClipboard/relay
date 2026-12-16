@@ -56,7 +56,8 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELAY_CN_DEPLOY_ENABLED == 'true'
     needs: publish
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Allow three 10-minute pulls, lock acquisition, verification and rollback.
+    timeout-minutes: 50
     permissions: {}
     environment:
       name: production-cn
