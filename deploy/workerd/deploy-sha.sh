@@ -27,9 +27,16 @@ flock -w 180 9 || fail 'Another deployment holds the lock.'
 
 require_current_main() {
   local main
-  main=$(GIT_TERMINAL_PROMPT=0 timeout 20 git ls-remote --exit-code \
-    https://github.com/UniClipboard/relay.git refs/heads/main) || fail 'Could not verify main.'
-  [[ $main == "$revision"$'\trefs/heads/main' ]] || fail 'This revision is no longer current on main.'
+  # Fetch a fresh ref for each check, including the one after the image pull.
+  main=$(curl --disable --fail --silent --show-error --max-time 20 \
+    --header 'Cache-Control: no-cache' --write-out '\n%{http_code}\n' \
+    "https://api.github.com/repos/UniClipboard/relay/git/ref/heads/main?request=$(date +%s%N)" |
+    jq -ers '
+      select(length == 2 and .[1] == 200) | .[0] |
+      select(.ref == "refs/heads/main" and .object.type == "commit") |
+      .object.sha | select(type == "string" and length == 40)') ||
+    fail 'Could not verify main through the GitHub API.'
+  [[ $main == "$revision" ]] || fail 'This revision is no longer current on main.'
 }
 
 compose() {
