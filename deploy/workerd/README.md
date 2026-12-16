@@ -121,9 +121,10 @@ container publication have their own jobs.
    requires a private package, provision a separate read-only package account
    and log Docker in as root on `sha` using a classic token with `read:packages`
    via standard input. Use a root-owned credential store. Verify that `sha` can
-   pull the published digest and read `refs/heads/main` from GitHub over HTTPS.
-3. On `sha`, install Docker Compose v2.21 or later, Bash, Git, curl, jq,
-   `flock`, `timeout`, OpenSSH, and sudo. The host script uses GitHub, GHCR,
+   pull the published digest and read `refs/heads/main` through the public
+   GitHub REST API at `https://api.github.com/repos/UniClipboard/relay/git/ref/heads/main`.
+3. On `sha`, install Docker Compose v2.21 or later, Bash, curl, jq,
+   `flock`, `timeout`, OpenSSH, and sudo. The host script uses `api.github.com`, GHCR,
    and the public Relay HTTPS endpoint. Verify that the GitHub-hosted runner
    can reach the configured SSH address and port.
 4. Prepare the Compose directory as described below. Install the reviewed
@@ -216,7 +217,10 @@ Leave `.env` absent until its first successful deployment.
 
 The managed deployment serializes changes with a GitHub job queue and a host
 `flock`. Under the host lock, it checks current `main` before pulling and again
-before changing the service. It verifies the OCI source commit label, then
+before changing the service. Each check requests a fresh ref from the GitHub
+REST API without credentials. A timeout, rate limit, unexpected response, or
+commit mismatch stops deployment and leaves the running service in place.
+The script verifies the OCI source commit label, then
 checks the running container's digest reference and image ID. It checks both
 loopback and public health for exactly the `cn` profile before atomically
 promoting `.env`. Pulling from GHCR by digest keeps registry tags out of the
