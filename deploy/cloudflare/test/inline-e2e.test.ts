@@ -168,12 +168,14 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     const deliveryToken = `dt_${crypto.randomUUID()}`;
     const tokHash = await tokenHashHex(deliveryToken);
 
-    const call = (path: string, init: RequestInit) => {
+    const call = (path: string, init: RequestInit, country?: string) => {
       const headers = new Headers(init.headers);
       if (relayKey && !headers.has("X-Unic-Relay-Key")) {
         headers.set("X-Unic-Relay-Key", relayKey);
       }
-      return worker.fetch(new Request(`${origin}${path}`, { ...init, headers }), workerEnv);
+      const request = new Request(`${origin}${path}`, { ...init, headers });
+      if (country) Object.defineProperty(request, "cf", { value: { country } });
+      return worker.fetch(request, workerEnv);
     };
     const ownerCall = async (method: string, path: string, extraHeaders: Record<string, string> = {}) =>
       call(path, {
@@ -308,10 +310,11 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     }
   });
 
-  it("supports disconnected catch-up after inline commit via GET /transfers and Accept: application/octet-stream GET /chunks/0 with zero S3 calls", async () => {
+  it.each(["before", "after"])("recovers ciphertext with zero S3 calls when the receiver closes %s creation", async (when) => {
     const fx = await setupMailbox();
     const ws = acceptTestWebSocket(await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" }));
 
+    if (when === "before") await ws.close();
     const ct0 = utf8Bytes("catch-up-inline-ciphertext-payload");
     const envelope = await makeSingleInlineEnvelope(ct0);
     const createRes = await fx.call(`${fx.mbPath}/transfers`, {
@@ -326,7 +329,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     expect((await createRes.json<{ upload_mode: string }>()).upload_mode).toBe("inline");
 
     // Simulate receiver disconnecting right after commit (missed WS frame or disconnected before processing).
-    await ws.close();
+    if (when === "after") await ws.close();
 
     // Catch-up list returns metadata + available_bitmap: "AQ" without inlining ciphertext.
     const listRes = await fx.ownerCall("GET", `${fx.mbPath}/transfers`);
@@ -363,11 +366,11 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     expect(s3Counts).toEqual({ put: 0, head: 0, get: 0, del: 0 });
   });
 
-  it("downgrades to presigned S3 when receiver is offline, legacy WS is present, WS disconnects before commit, or 1 MiB budget is full", async () => {
+  it("preserves unknown and legacy subscriptions and negotiates storage at the 1 MiB limit", async () => {
     const fx = await setupMailbox();
     const ct0 = utf8Bytes("downgrade-ciphertext-sample");
 
-    // 1. Offline receiver (no live WS subscriber) -> presigned.
+    // 1. Unknown receiver capability -> presigned.
     const envOffline = await makeSingleInlineEnvelope(ct0);
     const rOffline = await fx.call(`${fx.mbPath}/transfers`, {
       method: "POST",
@@ -394,7 +397,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     expect((await rMixed.json<{ upload_mode: string }>()).upload_mode).toBe("presigned");
     expect((await fx.ownerCall("DELETE", `${fx.mbPath}/transfers/${envMixed.transfer_id}`)).status).toBe(204);
 
-    // 3. Disconnect legacy subscriber -> now ONLY inline=1 is live, so inline succeeds; then disconnect inline=1 -> back to presigned!
+    // 3. Disconnect legacy subscriber -> now ONLY inline=1 is live, so inline succeeds; reconnect to refresh the last authenticated capability.
     await legacyWs.close();
     // Drain the queued announcement from inlineWs.
     await inlineWs.nextEvent();
@@ -410,6 +413,8 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     expect((await fx.ownerCall("POST", `${fx.mbPath}/transfers/${envOnline.transfer_id}/ack`)).status).toBe(204);
 
     await inlineWs.close();
+    const refreshed = acceptTestWebSocket(await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" }));
+    await refreshed.close();
     const envAfterDisconnect = await makeSingleInlineEnvelope(ct0);
     const rAfterDisconnect = await fx.call(`${fx.mbPath}/transfers`, {
       method: "POST",
@@ -417,10 +422,10 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       body: encodeSingleFrame(envAfterDisconnect, ct0),
     });
     expect(rAfterDisconnect.status).toBe(200);
-    expect((await rAfterDisconnect.json<{ upload_mode: string }>()).upload_mode).toBe("presigned");
+    expect((await rAfterDisconnect.json<{ upload_mode: string }>()).upload_mode).toBe("inline");
     expect((await fx.ownerCall("DELETE", `${fx.mbPath}/transfers/${envAfterDisconnect.transfer_id}`)).status).toBe(204);
 
-    // 3b. Client close with 1001 going_away cleans up WebSocket hibernation state and downgrades to presigned.
+    // 3b. Client close with 1001 going_away cleans up WebSocket hibernation state and retains the last capability.
     const goingAwayWs = acceptTestWebSocket(
       await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" })
     );
@@ -432,7 +437,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       body: encodeSingleFrame(envAfterClose, ct0),
     });
     expect(rAfterClose.status).toBe(200);
-    expect((await rAfterClose.json<{ upload_mode: string }>()).upload_mode).toBe("presigned");
+    expect((await rAfterClose.json<{ upload_mode: string }>()).upload_mode).toBe("inline");
     expect((await fx.ownerCall("DELETE", `${fx.mbPath}/transfers/${envAfterClose.transfer_id}`)).status).toBe(204);
 
     // 4. Per-mailbox 1 MiB inline budget -> 17th 64 KiB transfer downgrades to presigned!
@@ -461,9 +466,56 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       });
       expect(res17.status).toBe(200);
       expect((await res17.json<{ upload_mode: string }>()).upload_mode).toBe("presigned");
+
+      const logs = vi.spyOn(console, "info");
+      const overflow = await makeSingleInlineEnvelope(chunk64k);
+      const stored = await fxBudget.call(`${fxBudget.mbPath}/transfers`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${fxBudget.deliveryToken}`,
+          "Content-Type": INLINE_CONTENT_TYPE,
+          "X-Unic-Relay-Accept-Direct": "1",
+        },
+        body: encodeSingleFrame(overflow, chunk64k),
+      }, "CN");
+      expect(stored.status).toBe(200);
+      expect(await stored.json()).toMatchObject({ upload_mode: "direct", transfer_id: overflow.transfer_id });
+      expect(s3Counts).toMatchObject({ put: 1, head: 0, get: 0 });
+      const path = `${fxBudget.mbPath}/transfers/${overflow.transfer_id}`;
+      const grant = await fxBudget.ownerCall("GET", `${path}/chunks/0`, { Accept: "application/json" });
+      const { url } = await grant.json<{ url: string }>();
+      expect(new URL(url).origin).toBe(MOCK_CN_S3_ORIGIN);
+      const download = await fetch(url);
+      expect(new Uint8Array(await download.arrayBuffer())).toEqual(chunk64k);
+      expect((await fxBudget.ownerCall("POST", `${path}/ack`)).status).toBe(204);
+      expect(logs).toHaveBeenCalledWith(expect.objectContaining({
+        relay_step: "notification_publish", inline_fallback: "mailbox_full",
+      }));
     } finally {
       await wsBudget.close();
     }
+  });
+
+  it("clears offline capability on a legacy subscription and stores one copy for a new sender", async () => {
+    const fx = await setupMailbox();
+    const ws = acceptTestWebSocket(await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" }));
+    await ws.close();
+    const legacy = acceptTestWebSocket(await fx.ownerCall("GET", `${fx.mbPath}/events`, { Upgrade: "websocket" }));
+    await legacy.close();
+    const logs = vi.spyOn(console, "info");
+    const ct = utf8Bytes("offline-legacy-receiver");
+    const envelope = await makeSingleInlineEnvelope(ct);
+    const response = await fx.call(`${fx.mbPath}/transfers`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${fx.deliveryToken}`, "Content-Type": INLINE_CONTENT_TYPE,
+        "X-Unic-Relay-Accept-Direct": "1" },
+      body: encodeSingleFrame(envelope, ct),
+    });
+    expect(await response.json()).toMatchObject({ upload_mode: "direct" });
+    expect(s3Counts).toMatchObject({ put: 1, head: 0 });
+    expect(logs).toHaveBeenCalledWith(expect.objectContaining({
+      relay_step: "notification_publish", inline_fallback: "receiver_unknown",
+    }));
   });
 
   it("rejects corrupted/wrong-length/oversized/multi-chunk inline frames before quota deduction and prevents double-charge on duplicate retry", async () => {
@@ -613,7 +665,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     }
   });
 
-  it("falls back to presigned S3 at commit instant when WS disconnects while transfer creation is in flight before commit", async () => {
+  it("retains offline inline capability when WS disconnects during creation", async () => {
     const fx = await setupMailbox();
     const ws = acceptTestWebSocket(await fx.ownerCall("GET", `${fx.mbPath}/events?inline=1`, { Upgrade: "websocket" }));
 
@@ -649,8 +701,8 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     const createRes = await pendingCreate;
     expect(createRes.status).toBe(200);
     const created = await createRes.json<{ upload_mode: string; upload_urls?: unknown[] }>();
-    expect(created.upload_mode).toBe("presigned");
-    expect(created.upload_urls).toHaveLength(1);
+    expect(created.upload_mode).toBe("inline");
+    expect(created.upload_urls).toBeUndefined();
     expect((await fx.ownerCall("DELETE", `${fx.mbPath}/transfers/${envelope.transfer_id}`)).status).toBe(204);
   });
 
@@ -777,7 +829,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       (await delWithOwner(fx.owner, utf8Bytes(JSON.stringify({ subscription_id: "0123456789abcdef0123456789abcdef" })))).status
     ).toBe(204);
 
-    // Exact DELETE for subIdB closes wsB; next transfer immediately falls back to presigned.
+    // Exact DELETE for subIdB closes wsB; offline catch-up remains available.
     expect((await delWithOwner(fx.owner, utf8Bytes(JSON.stringify({ subscription_id: subIdB })))).status).toBe(204);
     expect((await wsB.waitClosed()).code).toBe(1000);
 
@@ -788,7 +840,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       body: encodeSingleFrame(env2, ct1),
     });
     expect(r2.status).toBe(200);
-    expect((await r2.json<{ upload_mode: string }>()).upload_mode).toBe("presigned");
+    expect((await r2.json<{ upload_mode: string }>()).upload_mode).toBe("inline");
     expect((await fx.ownerCall("DELETE", `${fx.mbPath}/transfers/${env2.transfer_id}`)).status).toBe(204);
   });
 
