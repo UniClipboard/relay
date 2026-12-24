@@ -69,6 +69,7 @@ const DEFAULT_MAX_TTL_SEC = 1800;
 const DEFAULT_MAX_SENDERS = 64;
 const DEFAULT_MAX_TRANSFERS = 32;
 const DEFAULT_EVENT_BUFFER = 128;
+const NONCE_CLEANUP_WINDOW_MS = 60_000;
 const MAX_INLINE_UPLOAD_URLS = 16;
 const OFFICIAL_RELAY_ORIGIN = "https://relay.uniclipboard.app";
 const FALLBACK_UPLOAD_BUDGET = 4 * (MAX_CHUNK_SIZE + GCM_TAG_SIZE);
@@ -595,7 +596,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     return rows.length > 0 ? rows[0].v : null;
   }
 
-  private async scheduleNextAlarm(): Promise<void> {
+  private async scheduleNextAlarm(scheduled: number | null = null): Promise<void> {
     const candidates: number[] = [];
     const row = this.ctx.storage.sql
       .exec<{
@@ -626,7 +627,11 @@ export class MailboxDurableObject extends DurableObject<Env> {
         RECEIPT_CLEANUP_WINDOW_MS
       )
       .one();
-    for (const v of [row.t, row.n, row.f, row.r, row.rt, row.rc, row.sb, row.sr]) {
+    if (row.n !== null) {
+      const latest = row.n + NONCE_CLEANUP_WINDOW_MS;
+      candidates.push(scheduled !== null && scheduled >= row.n ? Math.min(scheduled, latest) : latest);
+    }
+    for (const v of [row.t, row.f, row.r, row.rt, row.rc, row.sb, row.sr]) {
       if (v !== null) candidates.push(v);
     }
     if (this.notificationWebSockets().length > 0) {
@@ -642,8 +647,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
       await this.ctx.storage.deleteAlarm();
       return;
     }
-    const earliest = Math.min(...candidates);
-    await this.ctx.storage.setAlarm(Math.max(earliest, Date.now()));
+    const earliest = Math.max(Math.min(...candidates), Date.now());
+    if (earliest !== scheduled) await this.ctx.storage.setAlarm(earliest);
   }
 
   private sweepExpiredReservations(nowMs: number): void {
@@ -944,6 +949,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       return jsonErr(401, "unauthorized");
     }
 
+    const scheduled = await this.ctx.storage.getAlarm();
     this.ctx.storage.sql.exec("DELETE FROM nonces WHERE expires_at_ms <= ?", nowMs);
     const dup = this.ctx.storage.sql.exec<{ nonce: string }>("SELECT nonce FROM nonces WHERE nonce = ?", nonce).toArray();
     if (dup.length > 0) {
@@ -954,7 +960,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       nonce,
       nowMs + NONCE_REPLAY_WINDOW_MS
     );
-    await this.scheduleNextAlarm();
+    await this.scheduleNextAlarm(scheduled);
     return null;
   }
 

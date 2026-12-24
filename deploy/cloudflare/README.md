@@ -142,9 +142,10 @@ A sender with no active grant reserves synchronously through Cloud.
 Polling and repeated sender registration leave the stored mailbox ID and
 sender limit untouched when their values match, even after object eviction.
 Each verified owner request removes expired nonces before checking for
-reuse and stores the new nonce
-for the full 120-second window. The mailbox schedules idle cleanup at the
-last nonce expiry. Earlier transfer, notification and accounting deadlines
+reuse and stores the new nonce for the full 120-second window. An idle
+mailbox cleans up within 60 seconds of the last nonce expiry. Polls read
+the scheduled alarm and reuse it when it falls within this window, even
+after eviction. Earlier transfer, notification and accounting deadlines
 still take precedence.
 
 The registered Worker uses the node bearer and `X-Relay-Node-Id` when authenticating

@@ -236,6 +236,59 @@ describe("WebSocket Hibernation Events API", () => {
     });
   });
 
+  it("reuses the idle cleanup alarm across frequent polls and eviction", async () => {
+    const owner = await generateOwner();
+    const path = `/v1/relay/mailboxes/${owner.mailboxId}/transfers`;
+    const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(owner.mailboxId));
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    let writes = 0;
+    const countWrites = () => runInDurableObject(stub, (_instance, state) => {
+      const schedule = state.storage.setAlarm.bind(state.storage);
+      vi.spyOn(state.storage, "setAlarm").mockImplementation((deadline, options) => {
+        writes++;
+        return schedule(deadline, options);
+      });
+    });
+    const poll = async () => {
+      const headers = await signOwnerHeaders(owner, "GET", path);
+      const response = await worker.fetch(new Request(ORIGIN + path, { headers }), env);
+      expect(response.status).toBe(200);
+      await response.arrayBuffer();
+    };
+    const alarm = () => runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+    await countWrites();
+    for (let round = 0; round < 36; round++) {
+      if (round === 18) {
+        await evictDurableObject(stub);
+        await countWrites();
+      }
+      await poll();
+      const due = await alarm();
+      expect(due).toBeGreaterThanOrEqual(now + NONCE_REPLAY_WINDOW_MS);
+      expect(due).toBeLessThanOrEqual(now + NONCE_REPLAY_WINDOW_MS + 60_000);
+      now += 5000;
+    }
+    expect(writes).toBe(3);
+    const earlier = now + 30_000;
+    await runInDurableObject(stub, (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM nonces").one().count).toBe(24);
+      state.storage.sql.exec("INSERT INTO reserved_cancellations VALUES ('sender', 'transfer', ?)", earlier);
+    });
+    await poll();
+    await poll();
+    expect(await alarm()).toBe(earlier);
+    expect(writes).toBe(4);
+    now = earlier;
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    now = (await alarm())!;
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await alarm()).toBeNull();
+    await runInDurableObject(stub, (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM nonces").one().count).toBe(0);
+    });
+  });
+
   it("batches nonce cleanup across polls without delaying other deadlines or accepting replays", async () => {
     const owner = await generateOwner();
     const path = `/v1/relay/mailboxes/${owner.mailboxId}/transfers`;
