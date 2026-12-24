@@ -203,11 +203,19 @@ Optional `"cn"` profile non-secret vars:
 
 `/healthz` reports `storage_profiles` (e.g. `["global"]` or `["global", "cn"]`) without exposing credentials or endpoints.
 
-Worker logs record `relay_step` and `duration_ms` for Cloud verification, Cloud
-quota reservations, and the storage operations used for commit when an
-individual operation takes at least 250 ms. The storage steps identify the
-upload HEAD, snapshot copy, and snapshot HEAD. The timing fields contain no
-request payloads, object keys, or credentials.
+Worker logs record `relay_step` and `duration_ms` for Cloud verification, quota
+and storage operations that take at least 250 ms. Storage exceptions also
+emit a fixed `failure` category and, when available, `storage_status` even
+on fast failures. A commit uses `storage_upload_head` and
+`storage_snapshot_copy`. The latter checks the source ETag precondition
+and requires a complete XML success document with a result ETag. A 200
+response with an error document fails the commit.
+
+See the [per-node monitoring runbook](../monitoring/README.md).
+The [standalone Workerd node](../workerd/README.md) binds `S3_CN_SERVICE`
+to its private Shanghai COS bucket. Only signed China backend requests use
+this binding. Its client grants use COS global acceleration. Hosted Workers
+continue to use their configured endpoints and normal outbound transport.
 
 ### Shared offline uploads
 

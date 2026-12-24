@@ -140,7 +140,7 @@ func LoadStaticFromEnv(getenv func(string) string) (*StaticAuthorizer, error) {
 	var keyBytes []byte
 	keyFile := firstNonEmpty(getenv("RELAY_ACCESS_KEY_FILE"), getenv("UNIC_RELAY_ACCESS_KEY_FILE"))
 	if keyFile != "" {
-		b, err := readOwnerOnlySecretFile(keyFile)
+		b, err := ReadOwnerOnlySecretFile(keyFile)
 		if err != nil {
 			return nil, err
 		}
@@ -210,7 +210,8 @@ func (a *StaticAuthorizer) AuthorizeDevicePubKey(_ context.Context, req Request)
 	return Decision{Allowed: true, StatusCode: http.StatusOK}
 }
 
-func readOwnerOnlySecretFile(path string) ([]byte, error) {
+// ReadOwnerOnlySecretFile loads a non-empty credential and rejects group or public access on Unix.
+func ReadOwnerOnlySecretFile(path string) ([]byte, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("auth: stat credential file: %w", err)

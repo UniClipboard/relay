@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /**
- * Lightweight, zero-dependency AWS Signature Version 4 (SigV4) client for
+ * AWS Signature Version 4 (SigV4) client for
  * Cloudflare Workers using Web Crypto. Supports Tencent COS, Cloudflare R2,
  * AWS S3, Aliyun OSS, MinIO, and Backblaze B2.
  */
 
+import { DOMParser, onWarningStopParsing } from "@xmldom/xmldom";
+import { readLimited } from "./body";
 import { bytesToHex, sha256, utf8Bytes } from "./crypto";
 
 const EMPTY_PAYLOAD_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -18,6 +20,7 @@ export type StorageProfile = "global" | "cn";
 
 export interface S3Config {
   endpoint: string;
+  service?: Fetcher;
   publicEndpoint?: string;
   region: string;
   bucket: string;
@@ -42,9 +45,35 @@ export interface ObjectMeta {
 export class S3Error extends Error {
   constructor(
     message: string,
-    public readonly status: number
+    public readonly status: number,
+    public readonly failure: "storage_http" | "invalid_metadata" | "invalid_copy_result" = "storage_http"
   ) {
     super(message);
+  }
+}
+
+function objectMeta(size: number, rawETag: string | null): ObjectMeta {
+  const etag = rawETag?.trim().replace(/^"(.*)"$/, "$1");
+  if (!Number.isSafeInteger(size) || size < 0 || !etag || /["\s]/.test(etag)) {
+    throw new S3Error("Invalid S3 object metadata", 200, "invalid_metadata");
+  }
+  return { size, etag };
+}
+
+function validCopyResult(bytes: Uint8Array | null): boolean {
+  if (!bytes?.length) return false;
+  try {
+    const xml = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+    if (xml.includes("<!DOCTYPE")) return false;
+    const parser = new DOMParser({ onError: onWarningStopParsing });
+    const root = parser.parseFromString(xml, "application/xml").documentElement;
+    if (root?.localName !== "CopyObjectResult" || root.getElementsByTagNameNS("*", "Error").length) return false;
+    const tags = root.getElementsByTagNameNS("*", "ETag");
+    const tag = tags.item(0);
+    return tags.length === 1 && tag?.parentNode === root && !!tag.textContent?.trim();
+  } catch {
+    // XML parser messages can contain provider response data.
+    return false;
   }
 }
 
@@ -79,6 +108,7 @@ function loadExactS3ProfileConfig(env: Env, profile: StorageProfile): S3Config |
 
   return {
     endpoint,
+    service: isCn ? env.S3_CN_SERVICE : undefined,
     publicEndpoint,
     region,
     bucket,
@@ -212,22 +242,16 @@ export class S3Client {
     if (this.r2) {
       const obj = await this.r2.head(key);
       if (!obj) return null;
-      return {
-        size: obj.size,
-        etag: obj.etag.replace(/^"|"$/g, ""),
-      };
+      return objectMeta(obj.size, obj.etag);
     }
     const resp = await this.signedFetch("HEAD", key, nowMs);
     if (resp.status === 404) return null;
-    if (!resp.ok) {
+    if (resp.status !== 200) {
       throw new S3Error(`S3 HEAD failed with status ${resp.status}`, resp.status);
     }
-    const rawLen = resp.headers.get("Content-Length") ?? "0";
-    const size = Number.parseInt(rawLen, 10);
-    return {
-      size: Number.isFinite(size) ? size : 0,
-      etag: (resp.headers.get("ETag") ?? "").replace(/^"|"$/g, ""),
-    };
+    // Missing metadata must not turn into a zero-byte upload and trigger destructive rejection.
+    const length = resp.headers.get("Content-Length") ?? "";
+    return objectMeta(/^\d+$/.test(length) ? Number(length) : NaN, resp.headers.get("ETag"));
   }
 
   async putObject(
@@ -331,9 +355,13 @@ export class S3Client {
       "x-amz-copy-source-if-match": `"${etag}"`,
       "x-amz-metadata-directive": "REPLACE",
     });
-    // CopyObject can report an error in a successful HTTP response.
-    if (!resp.ok || !/<CopyObjectResult(?:\s|\/?>)/.test(await resp.text())) {
+    if (resp.status !== 200) {
+      await resp.body?.cancel();
       throw new S3Error(`S3 COPY failed with status ${resp.status}`, resp.status);
+    }
+    // A 200 can carry an Error document. Parse the entire result before publishing the snapshot.
+    if (!validCopyResult(await readLimited(resp.body, 64 * 1024))) {
+      throw new S3Error("Invalid S3 copy result", resp.status, "invalid_copy_result");
     }
   }
 
@@ -389,13 +417,16 @@ export class S3Client {
     const sig = bytesToHex(await hmacSha256(keyBytes, utf8Bytes(stringToSign)));
     const authHeader = `AWS4-HMAC-SHA256 Credential=${this.cfg.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${sig}`;
 
-    return fetch(`${scheme}://${host}${canonicalUri}`, {
+    const url = `${scheme}://${host}${canonicalUri}`;
+    const init: RequestInit = {
       method,
       headers: { ...headers, Authorization: authHeader },
       body,
       redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
-    });
+    };
+    // Only signed backend operations use the standalone node's fixed COS service.
+    return this.cfg.service ? this.cfg.service.fetch(url, init) : fetch(url, init);
   }
 
   private objectAddress(ep: URL, key: string): { scheme: string; host: string; canonicalUri: string } {

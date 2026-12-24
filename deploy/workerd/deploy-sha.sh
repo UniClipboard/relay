@@ -64,6 +64,16 @@ compose() {
     timeout 90 docker compose --env-file /dev/null --project-name "$project" --file compose.yaml "${@:2}"
 }
 
+# Check the effective private backend and public grants without printing the environment.
+compose "$image" config --format json 2>/dev/null |
+  jq -e '.services.relay.environment |
+    .S3_CN_ENDPOINT == "https://cos.ap-shanghai.myqcloud.com" and
+    .S3_CN_PUBLIC_ENDPOINT == "https://cos.accelerate.myqcloud.com" and
+    .S3_CN_REGION == "ap-shanghai" and
+    (.S3_CN_BUCKET | length <= 63 and test("^[a-z0-9][a-z0-9-]*-[0-9]+$")) and
+    .S3_CN_FORCE_PATH_STYLE == "false"' >/dev/null ||
+  fail 'Check the Shanghai COS bucket, endpoints, region and virtual-host addressing in relay.env.'
+
 relay_container() {
   docker ps "$@" --quiet --no-trunc \
     --filter "label=com.docker.compose.project=$project" \

@@ -88,6 +88,13 @@ Run the official regional Relay as a single Compose service with local SQLite
 Durable Objects. See the [standalone deployment guide](deploy/workerd/README.md)
 for the image, reverse proxy, and managed China node deployment.
 
+## Official Relay health monitoring
+
+Use the [synthetic probe and alerting runbook](deploy/monitoring/README.md)
+to verify inline delivery and signed object transfers on each official node.
+The [China commit incident](docs/relay-34.md) explains how the storage path
+can fail while `/healthz` stays green.
+
 ---
 
 ## Tencent Cloud Serverless Evaluation

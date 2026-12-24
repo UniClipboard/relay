@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+route:
+  receiver: relay-on-call
+  # A latency warning must not resend a resolved page from the same stage.
+  group_by: [node, flow, stage, severity]
+  group_wait: 30s
+  group_interval: 2m
+  repeat_interval: 4h
+
+receivers:
+  - name: relay-on-call
+    webhook_configs:
+      - url_file: /etc/relay-monitor/oncall-url
+        send_resolved: true
+        http_config:
+          follow_redirects: false
+          authorization:
+            credentials_file: /etc/relay-monitor/oncall-bearer

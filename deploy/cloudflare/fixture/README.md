@@ -31,8 +31,20 @@ The optional `-late-cleanup` case takes about 65 additional seconds. It
 releases a blocked PUT after cancellation and observes the cleanup alarm
 remove the late object. The smoke test writes balance and count evidence to
 stdout. It verifies Owner Auth and its origin binding, missing access key
-rejection, SSE delivery, staged PUT, cancellation, pre-cancellation, committed
-download and accounting, real expiry, and a clean reset.
+rejection, WebSocket delivery, staged PUT, cancellation, pre-cancellation,
+commit retry after incomplete HEAD metadata, committed download and accounting,
+real expiry, a clean reset and one server-side streaming PUT followed by ACK.
+
+Pass `--cn` after the directory in the Node command to run the same quota
+smoke against the China profile. This uses the two endpoints and signing
+region from the public Workerd environment example.
+The simulated store verifies the Shanghai signing scope on both paths. The
+public listener accepts the accelerated virtual host for client grants.
+Only the dedicated `S3_CN_SERVICE` binding can reach the regional hostname.
+The [packaged image test](../../workerd/README.md#isolated-storage-acceptance)
+also checks the real Workerd network policy and TLS. Run the
+[isolated monitoring drill](../../monitoring/README.md#isolated-drill)
+for both profiles.
 
 ## Connect Go subprocesses
 
@@ -43,21 +55,25 @@ Both subprocesses can use the temporary credential returned by the reset.
 Give it to subprocesses through private IPC or stdin. Keep it out of argv,
 logs, and artifacts.
 
-Keep the Relay base URL and Owner Auth origin exactly
-`https://relay.uniclipboard.app`. Keep storage grants as issued to
-`https://relay-storage.test`. For all three injected Go Relay clients
-(`HTTPClient`, `SSEClient`, and `StorageClient`), configure a test-only
-`http.Transport` with these rules:
+Keep the Relay base URL and Owner Auth origin identical. Accept only the
+following pairs of hosts. Use HTTPS for both.
+
+| Profile | Relay | Client storage |
+| --- | --- | --- |
+| Global | `relay.uniclipboard.app` | `relay-storage.test` |
+| China | `relay.unic.z2blog.com` | `fixture-chunks-1250000000.cos.accelerate.myqcloud.com` |
+
+For the HTTP, WebSocket and storage clients, configure a test-only
+`http.Transport` with these rules.
 
 - Use a fresh root pool containing only the PEM from `ca_file`. Keep TLS host
   verification on.
-- Set `Proxy: nil`. In `DialContext`, permit exactly
-  `relay.uniclipboard.app:443` and `relay-storage.test:443`. Dial the
+- Set `Proxy: nil`. In `DialContext`, permit only the two hosts in the
+  selected row on port 443. Dial the
   `127.0.0.1:<port>` value from `tls_address` for those hosts.
 - Reject all other destinations and redirects. Keep the request URL, HTTP Host,
   and TLS SNI in their original form.
-- Use a separate SSE client with no overall timeout. The transport can be
-  shared with the other clients.
+- Sign the WebSocket upgrade as an owner GET on the events route.
 
 See `openFixture` in `smoke.go` for the dial and TLS implementation. Do not
 install the test CA system-wide or modify DNS, trust stores, or production
@@ -68,7 +84,7 @@ The control protocol is HTTP over the private `control.sock`. A Go control
 client can set `DialContext` to dial network `unix` at that path and request
 `http://fixture/state`. The Unix socket and ready file live in the fixture
 directory with mode 0700. Workerd and the TLS bridge listen only on loopback.
-The Worker outbound binding allows only the local storage handler. The fixture
+All storage requests stay in local handlers. The fixture
 disables Miniflare telemetry and CF metadata lookup.
 
 | Method and path | Request | Result |
@@ -77,6 +93,7 @@ disables Miniflare telemetry and CF metadata lookup.
 | `GET /state` | Empty | Local `month_start_ms`, `quota_bytes`, `used_bytes`, `held_bytes`, `available_bytes`, reservation counts, object counts, barrier counters, and Cloud settlement counters and entries. |
 | `POST /put/arm` | Empty | Arms a one-shot barrier. Returns 409 if already armed or waiting. |
 | `POST /put/release` | Empty | Lets the waiting PUT store its buffered ciphertext and return. Returns 409 if no PUT is waiting. |
+| `POST /fault/{mode}` | Empty | Select `head`, `no-size`, `no-etag`, `copy`, `embedded`, `truncated`, `oversized`, `slow`, or `corrupt`. Use `none` to restore service. |
 
 Poll `put.waiting` before triggering the competing P2P result. The barrier
 blocks a staged PUT after validating the grant and reading the ciphertext.

@@ -94,7 +94,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
         const src = s3Objects.get(copySource);
         if (!src) return new Response(null, { status: 404 });
         s3Objects.set(url.pathname, src.slice());
-        return new Response("<CopyObjectResult></CopyObjectResult>");
+        return new Response(`<CopyObjectResult><ETag>${await objectETag(src)}</ETag></CopyObjectResult>`);
       }
       const obj = new Uint8Array(await req.arrayBuffer());
       s3Objects.set(url.pathname, obj);

@@ -6,7 +6,7 @@ WORKDIR /src
 COPY cloudflare/package.json cloudflare/package-lock.json ./
 RUN npm ci --include=dev --no-audit --no-fund
 COPY cloudflare/src ./src
-RUN ./node_modules/.bin/esbuild src/index.ts --bundle --format=esm --platform=neutral \
+RUN ./node_modules/.bin/esbuild src/index.ts --bundle --format=esm --platform=neutral --main-fields=module,main \
       --external:cloudflare:workers --outfile=/out/worker.mjs \
     && node -p 'require("node:tls").rootCertificates.join("\n")' > /out/ca-certificates.crt \
     && case "$TARGETARCH" in \
@@ -24,8 +24,9 @@ LABEL org.opencontainers.image.source="https://github.com/UniClipboard/relay" \
 COPY --from=build /out/workerd /usr/local/bin/workerd
 COPY --from=build /out/worker.mjs /app/worker.mjs
 COPY --from=build /out/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY workerd/relay.capnp /app/relay.capnp
+COPY --chmod=0444 workerd/relay.capnp /app/relay.capnp
+COPY --chmod=0555 workerd/start.sh /app/start.sh
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 EXPOSE 8080
 USER 65532:65532
-ENTRYPOINT ["/usr/local/bin/workerd", "serve", "--experimental", "/app/relay.capnp"]
+ENTRYPOINT ["/app/start.sh"]

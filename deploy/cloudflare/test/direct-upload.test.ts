@@ -111,7 +111,7 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
         if (url.origin === MOCK_S3_ORIGIN && globalETags.has(sourcePath)) {
           globalETags.set(url.pathname, globalETags.get(sourcePath)!);
         }
-        return new Response("<CopyObjectResult></CopyObjectResult>");
+        return new Response(`<CopyObjectResult><ETag>${await etagFor(sourcePath, src)}</ETag></CopyObjectResult>`);
       }
       s3Counts.put++;
       const failure = await failNextS3Put?.(req);

@@ -28,6 +28,7 @@ interface Env {
   S3_PRESIGN_TTL_SEC?: string;
 
   S3_CN_ENDPOINT?: string;
+  S3_CN_SERVICE?: Fetcher;
   S3_CN_PUBLIC_ENDPOINT?: string;
   S3_CN_REGION?: string;
   S3_CN_BUCKET?: string;

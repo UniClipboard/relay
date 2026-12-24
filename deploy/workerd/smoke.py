@@ -70,13 +70,17 @@ def run(image, previous_image):
         (root / "state").mkdir()
         env_file = root / "relay.env"
         env_file.touch(mode=0o600)
-        env_file.write_text(
-            f"RELAY_MANAGEMENT_KEY={key}\n"
-            "S3_CN_ENDPOINT=https://cos.ap-guangzhou.myqcloud.com\nS3_CN_REGION=ap-guangzhou\n"
-            "S3_CN_BUCKET=fixture-1250000000\n"
-            f"S3_CN_ACCESS_KEY_ID={secrets.token_hex(16)}\nS3_CN_SECRET_ACCESS_KEY={secrets.token_hex(32)}\n"
-        )
-        compose_args = ("compose", "--env-file", "/dev/null", "--project-name", project, "-f", str(root / "compose.yaml"))
+        values = dict(line.split("=", 1) for line in config.with_name("relay.env.example").read_text().splitlines()
+                      if line and not line.startswith("#"))
+        values.update(RELAY_MANAGEMENT_KEY=key, S3_CN_BUCKET="fixture-1250000000",
+                      S3_CN_ACCESS_KEY_ID=secrets.token_hex(16), S3_CN_SECRET_ACCESS_KEY=secrets.token_hex(32))
+        env_file.write_text("".join(f"{name}={value}\n" for name, value in values.items()))
+        # Exercise the private DNS startup guard without consulting the public resolver.
+        override = root / "fixture.yaml"
+        override.write_text("services:\n  relay:\n    extra_hosts:\n"
+                            "      - fixture-1250000000.cos.ap-shanghai.myqcloud.com=10.0.0.10\n")
+        compose_args = ("compose", "--env-file", "/dev/null", "--project-name", project,
+                        "-f", str(root / "compose.yaml"), "-f", str(override))
         env = dict(os.environ, RELAY_CN_ORIGIN=f"https://{ORIGIN}", RELAY_CN_PORT="0")
 
         def compose(ref, *args):
@@ -92,12 +96,18 @@ def run(image, previous_image):
             image_id = docker("image", "inspect", "--format", "{{.Id}}", ref)
             if docker("inspect", "--format", "{{.Image}} {{.Config.User}}", container) != f"{image_id} 65532:65532":
                 raise RuntimeError("Unexpected image or user in the running container")
-            address = compose(ref, "port", "relay", "8080")
-            host, port = address.rsplit(":", 1)
-            if host != "127.0.0.1":
-                raise RuntimeError("The relay was published outside loopback")
-            await_health(int(port))
-            return container, int(port), image_id
+            settings = json.loads(docker("inspect", "--format", "{{json .Config.Env}}", container))
+            if not {"S3_CN_ENDPOINT=https://cos.ap-shanghai.myqcloud.com", "S3_CN_REGION=ap-shanghai",
+                    "S3_CN_PUBLIC_ENDPOINT=https://cos.accelerate.myqcloud.com",
+                    "S3_CN_FORCE_PATH_STYLE=false"}.issubset(settings):
+                raise RuntimeError("Check the Shanghai backend and accelerated client grants")
+            ports = json.loads(docker("inspect", "--format", "{{json .NetworkSettings.Ports}}", container))
+            bindings = ports.get("8080/tcp") or []
+            if len(bindings) != 1 or bindings[0]["HostIp"] != "127.0.0.1":
+                raise RuntimeError("Expected one loopback port for the running relay container")
+            port = int(bindings[0]["HostPort"])
+            await_health(port)
+            return container, port, image_id
 
         try:
             state_directory("/usr/bin/install", "-d", "-m", "700", "-o", "65532", "-g", "65532", "/state/workerd")
@@ -126,6 +136,8 @@ def run(image, previous_image):
                               '{{index .Config.Labels "org.opencontainers.image.revision"}}', image)
             return {
                 "health": HEALTH,
+                "cos_backend": "ap-shanghai",
+                "cos_client": "accelerate",
                 "image_id": image_id,
                 "image_platform": platform,
                 "source_revision": revision,

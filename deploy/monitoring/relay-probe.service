@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[Unit]
+Description=UniClipboard Relay synthetic probes
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/relay-probe
+LoadCredential=cn:/etc/relay-monitor/cn
+LoadCredential=global:/etc/relay-monitor/global
+DynamicUser=yes
+Restart=on-failure
+RestartSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitCORE=0
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

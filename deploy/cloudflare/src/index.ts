@@ -974,9 +974,8 @@ export default {
         clearAuthorityCache();
       }
       return resp;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "unknown_error";
-      console.error(JSON.stringify({ message: "unhandled worker error", error: message }));
+    } catch {
+      console.error({ message: "unhandled worker error" });
       return Response.json({ error: "internal_error" }, { status: 500 });
     }
   },
