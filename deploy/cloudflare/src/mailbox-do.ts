@@ -583,7 +583,11 @@ export class MailboxDurableObject extends DurableObject<Env> {
   }
 
   private setMailboxId(mailboxId: string): void {
-    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('mailbox_id', ?)", mailboxId);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO meta (k, v) VALUES ('mailbox_id', ?)
+       ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE meta.v <> excluded.v`,
+      mailboxId
+    );
   }
 
   private getMailboxId(): string | null {
@@ -1257,21 +1261,16 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }
     }
 
-    const exists = this.ctx.storage.sql
-      .exec<{ token_hash: string }>("SELECT token_hash FROM senders WHERE token_hash = ?", tokenHash)
-      .toArray();
-    if (exists.length === 0) {
+    const existing = this.readSender(tokenHash);
+    if (!existing) {
       const count = this.ctx.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM senders").one().c;
       if (count >= this.maxSenders) {
         return jsonErr(429, "too_many_senders");
       }
+      this.ctx.storage.sql.exec("INSERT INTO senders (token_hash, max_bytes) VALUES (?, ?)", tokenHash, maxBytes);
+    } else if (existing.max_bytes !== maxBytes) {
+      this.ctx.storage.sql.exec("UPDATE senders SET max_bytes = ? WHERE token_hash = ?", maxBytes, tokenHash);
     }
-
-    this.ctx.storage.sql.exec(
-      "INSERT OR REPLACE INTO senders (token_hash, max_bytes) VALUES (?, ?)",
-      tokenHash,
-      maxBytes
-    );
     return new Response(null, { status: 204 });
   }
 

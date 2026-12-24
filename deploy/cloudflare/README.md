@@ -138,8 +138,11 @@ check the current node state. Anonymous self-hosted deployments are unaffected.
 Authentication alone does not start a quota lease. The first new transfer
 reservation records account activity and schedules background acquisition.
 A sender with no active grant reserves synchronously through Cloud.
-Each verified owner request
-removes expired nonces before checking for reuse and stores the new nonce
+
+Polling and repeated sender registration leave the stored mailbox ID and
+sender limit untouched when their values match, even after object eviction.
+Each verified owner request removes expired nonces before checking for
+reuse and stores the new nonce
 for the full 120-second window. The mailbox schedules idle cleanup at the
 last nonce expiry. Earlier transfer, notification and accounting deadlines
 still take precedence.

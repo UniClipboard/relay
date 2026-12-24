@@ -196,6 +196,46 @@ describe("WebSocket Hibernation Events API", () => {
     })).status).toBe(503);
   });
 
+  it("avoids rewriting unchanged mailbox and sender rows across polls and restarts", async () => {
+    const owner = await generateOwner();
+    const path = `/v1/relay/mailboxes/${owner.mailboxId}`;
+    const sender = `${path}/senders/${await tokenHashHex(crypto.randomUUID())}`;
+    const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(owner.mailboxId));
+    await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec("CREATE TABLE writes (target TEXT NOT NULL)");
+      for (const table of ["meta", "senders"]) {
+        for (const operation of ["INSERT", "UPDATE"]) {
+          sql.exec(`CREATE TRIGGER count_${table}_${operation} AFTER ${operation} ON ${table}
+            BEGIN INSERT INTO writes VALUES ('${table}'); END`);
+        }
+      }
+    });
+    const register = async (limit: number) => {
+      const body = utf8Bytes(JSON.stringify({ max_bytes: limit }));
+      const headers = await signOwnerHeaders(owner, "PUT", sender, body);
+      const response = await worker.fetch(new Request(ORIGIN + sender, { method: "PUT", headers, body }), env);
+      expect(response.status).toBe(204);
+    };
+    for (let round = 0; round < 10; round++) {
+      const headers = await signOwnerHeaders(owner, "GET", `${path}/transfers`);
+      const response = await worker.fetch(new Request(`${ORIGIN}${path}/transfers`, { headers }), env);
+      expect(response.status).toBe(200);
+      await response.arrayBuffer();
+      await register(2048);
+      if (round === 0) await evictDurableObject(stub);
+    }
+    await register(1024);
+    await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+      expect(sql.exec("SELECT v = ? AS matches FROM meta WHERE k = 'mailbox_id'", owner.mailboxId).one().matches).toBe(1);
+      expect(sql.exec("SELECT max_bytes FROM senders").one().max_bytes).toBe(1024);
+      expect(sql.exec("SELECT COUNT(*) AS count FROM nonces").one().count).toBe(21);
+      expect(sql.exec("SELECT target, COUNT(*) AS count FROM writes GROUP BY target ORDER BY target").toArray())
+        .toEqual([{ target: "meta", count: 1 }, { target: "senders", count: 2 }]);
+    });
+  });
+
   it("batches nonce cleanup across polls without delaying other deadlines or accepting replays", async () => {
     const owner = await generateOwner();
     const path = `/v1/relay/mailboxes/${owner.mailboxId}/transfers`;
