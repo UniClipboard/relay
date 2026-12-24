@@ -22,7 +22,6 @@ import {
   validTransferId,
   VERSION,
 } from "./crypto";
-import { leaseAccount } from "./lease-do";
 import { getNodeRegistry, handleNodeRegistration } from "./node-registration";
 import {
   type AccountProjectionEvent,
@@ -870,14 +869,7 @@ export default {
       const authResult =
         authority && authority.auth_source === "local"
           ? await verifyLocalAccessKey(presentedKey, env)
-          : await verifyCloudAccessKey(presentedKey, env, node ? {
-              node,
-              onVerified: (subject, keyHash) => {
-                if (!isMailboxRead && !node.draining && ctx) {
-                  ctx.waitUntil(leaseAccount(env, subject).warm(subject, keyHash).catch(() => undefined));
-                }
-              },
-            } : undefined);
+          : await verifyCloudAccessKey(presentedKey, env, node ? { node } : undefined);
       if (!authResult.allowed) {
         return Response.json(
           { error: authResult.error ?? "unauthorized" },

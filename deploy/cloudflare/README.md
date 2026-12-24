@@ -135,8 +135,10 @@ mailbox listing or WebSocket upgrade therefore returns `401` before the
 lifecycle lookup, even if that node is disabled. Requests with a key still
 check the current node state. Anonymous self-hosted deployments are unaffected.
 
-Listings and subscriptions do not prefetch quota leases. A sender with no
-active grant can still reserve synchronously. Each verified owner request
+Authentication alone does not start a quota lease. The first new transfer
+reservation records account activity and schedules background acquisition.
+A sender with no active grant reserves synchronously through Cloud.
+Each verified owner request
 removes expired nonces before checking for reuse and stores the new nonce
 for the full 120-second window. The mailbox schedules idle cleanup at the
 last nonce expiry. Earlier transfer, notification and accounting deadlines

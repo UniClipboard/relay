@@ -288,10 +288,14 @@ it("provisions a regional node, pins ambiguous quota paths, and drains an existi
   const publicBytes = new Uint8Array(await crypto.subtle.exportKey("raw", publicKey) as ArrayBuffer);
   const mailbox = await deriveMailboxId(ORIGIN, publicBytes);
   const path = `/v1/relay/mailboxes/${mailbox}`;
-  const call = (route: string, method: string, headers: Record<string, string>, body?: string | Uint8Array) =>
-    worker.fetch(new Request(`${ORIGIN}${path}${route}`, {
+  const call = async (route: string, method: string, headers: Record<string, string>, body?: string | Uint8Array) => {
+    const ctx = createExecutionContext();
+    const response = await worker.fetch(new Request(`${ORIGIN}${path}${route}`, {
       method, headers: { "X-Unic-Relay-Key": ACCESS, ...headers }, body,
-    }), workerEnv);
+    }), workerEnv, ctx);
+    await waitOnExecutionContext(ctx);
+    return response;
+  };
   const ownerCall = async (route: string, method: string) => {
     const time = String(Math.floor(Date.now() / 1000));
     const nonce = crypto.randomUUID();
@@ -315,6 +319,10 @@ it("provisions a regional node, pins ambiguous quota paths, and drains an existi
   const registeredSender = await ownerCall(senderRoute, "PUT");
   expect({ status: registeredSender.status, body: await registeredSender.text(), verifyCalls })
     .toEqual({ status: 204, body: "", verifyCalls: 1 });
+  await runInDurableObject(account, async (_instance, state) => {
+    expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM activity").one().count).toBe(0);
+    expect(await state.storage.getAlarm()).toBeNull();
+  });
   const first = envelope();
   const lost = await create(first);
   expect(lost.status).toBe(503);

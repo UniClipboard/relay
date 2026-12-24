@@ -135,12 +135,6 @@ export class LeaseAccountDurableObject extends DurableObject<Env> {
     );
   }
 
-  async warm(subject: string, keyHash: string): Promise<void> {
-    const now = Date.now();
-    this.recordActivity(subject, keyHash, now);
-    await this.schedule();
-  }
-
   private reservation(id: string): Reservation | undefined {
     return this.sql.exec<Reservation>("SELECT * FROM reservations WHERE reservation_id = ?", id).toArray()[0];
   }

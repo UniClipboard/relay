@@ -165,7 +165,6 @@ export async function verifyCloudAccessKey(
     nowMs?: number;
     fetchFn?: typeof fetch;
     node?: OfficialRelayNode;
-    onVerified?: (subject: string, keyHash: string) => void;
   }
 ): Promise<AccessKeyResult> {
   const node = options?.node;
@@ -277,7 +276,6 @@ export async function verifyCloudAccessKey(
     ...(node && { nodeDraining: parsed.node_draining === true }),
   };
   setCachedCloudDecision(cacheKey, allowed, Math.min(nowMs + cacheTtlSec * 1000, validUntil), nowMs);
-  if (subject && !allowed.nodeDraining) options?.onVerified?.(subject, keyHash);
   return allowed;
 }
 
