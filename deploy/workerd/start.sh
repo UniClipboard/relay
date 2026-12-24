@@ -16,10 +16,12 @@ if ! awk 'BEGIN {
 fi
 
 host="$S3_CN_BUCKET.cos.ap-shanghai.myqcloud.com"
-# Require private or shared IPv4 answers at startup. Keep the DNS name for TLS.
+# Shanghai COS also uses a single link-local service address on Tencent Cloud.
+# Check every answer and keep the DNS name for TLS.
 if ! getent ahosts "$host" | awk '
   $2 == "STREAM" {
     seen = 1
+    if ($1 == "169.254.0.47") next
     if (split($1, ip, /\./) != 4 || !(ip[1] == 10 ||
         (ip[1] == 172 && ip[2] >= 16 && ip[2] <= 31) ||
         (ip[1] == 192 && ip[2] == 168) ||

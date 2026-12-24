@@ -32,6 +32,8 @@ def check_startup(image, env_file):
     for case, override, addresses in [
         ("public_dns", None, ["192.0.2.1"]),
         ("mixed_dns", None, ["10.0.0.10", "192.0.2.1"]),
+        ("other_link_local", None, ["169.254.0.48"]),
+        ("mixed_metadata", None, ["169.254.0.47", "169.254.169.254"]),
         ("invalid_bucket", "S3_CN_BUCKET=fixture.invalid-1250000000", ["10.0.0.10"]),
         ("wrong_region", "S3_CN_REGION=ap-guangzhou", ["10.0.0.10"]),
         ("accelerated_backend", "S3_CN_ENDPOINT=https://cos.accelerate.myqcloud.com", ["10.0.0.10"]),

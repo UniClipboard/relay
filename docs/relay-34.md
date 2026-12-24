@@ -32,8 +32,12 @@ an HTTPS `ExternalServer` binding named `S3_CN_SERVICE`. Its only target is
 `<bucket>.cos.ap-shanghai.myqcloud.com:443`. The [entrypoint](../deploy/workerd/start.sh)
 checks the two endpoints, virtual-host addressing, the signing region and
 the bucket label before passing this target to Workerd. Startup rejects
-missing, public or mixed DNS answers. Private and shared IPv4 answers are
-allowed. DNS must continue to resolve privately while the service runs.
+missing answers and any answer outside the allowed set. This set includes
+private and shared IPv4 addresses and the Shanghai COS service address
+`169.254.0.47`. During deployment, both the regional and bucket hostnames
+resolved to this address on `sha` and passed TLS hostname verification.
+The original guard in #35 rejected this address. All other link-local
+addresses remain blocked. DNS must continue to resolve privately at runtime.
 The binding uses the hostname for SNI and certificate verification.
 
 The S3 client uses the binding for signed backend operations on the China
