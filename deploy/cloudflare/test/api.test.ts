@@ -249,7 +249,7 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
   }
 
 
-  it.each(["all", "partial", "expiry", "notifications", "revoked anchor"])("shares one charged object across mailboxes (%s)", async (scenario) => {
+  it.each(["all", "partial", "expiry", "notifications", "revoked anchor", "reservation expiry"])("shares one charged object across mailboxes (%s)", async (scenario) => {
     const excludeTargets = scenario === "partial";
     const cloudEnv = { ...env, CLOUD_VERIFY_URL: MOCK_CLOUD_VERIFY_URL, CLOUD_VERIFY_SECRET: "test-cloud-secret" };
     const reservations: number[] = [];
@@ -346,7 +346,23 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     }
 
     const exclusion = excludeTargets ? [third.recipientId] : [];
-    const pending = excludeTargets ? [anchor, second] : scenario === "revoked anchor" ? targets.slice(1) : targets;
+    const pending = targets.filter((target) => {
+      if (excludeTargets) return target === anchor || target === second;
+      if (scenario === "revoked anchor") return target !== anchor;
+      if (scenario === "reservation expiry") return target !== fourth;
+      return true;
+    });
+    if (scenario === "reservation expiry") {
+      for (const target of [third, fourth]) {
+        const mailbox = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(target.mailboxId));
+        await runInDurableObject(mailbox, (_, state) => {
+          state.storage.sql.exec(`INSERT INTO transfer_reservations
+            (transfer_id, reservation_id, subject, month_start_ms, bytes, status, created_at_ms, expires_at_ms)
+            VALUES (?, 'reservation', 'fixture', 0, 1, 'reserving', 0, ?)`,
+            id, target === third ? now - 1 : now + 60_000);
+        });
+      }
+    }
     if (excludeTargets) expect((await fourth.ownerCall("DELETE", fourth.senderPath)).status).toBe(204);
     const expected = pending.map((target) => target.recipientId).sort();
     const publishAndCheck = async () => {

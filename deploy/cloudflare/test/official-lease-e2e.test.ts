@@ -24,6 +24,76 @@ const BYTES = CHUNK.byteLength;
 
 afterEach(() => vi.restoreAllMocks());
 
+it.each(["lease", "mailbox"])("batches %s receipt deadlines without deleting live rows", async (kind) => {
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const first = now + 120_000;
+  const account = kind === "lease";
+  const namespace = account ? env.LEASE_ACCOUNT_DO : env.MAILBOX_DO;
+  const stub: DurableObjectStub = namespace.get(namespace.idFromName("receipt-burst"));
+  const table = account ? "reservations" : "transfer_reservations";
+  const column = account ? "retain_until_ms" : "expires_at_ms";
+  await runInDurableObject(stub, async (_instance, state) => {
+    state.storage.sql.exec(`WITH RECURSIVE burst(num) AS (
+      VALUES(0) UNION ALL SELECT num + 1 FROM burst WHERE num < 179
+    ) ${account
+      ? `INSERT INTO reservations (reservation_id, bytes, releasable, retain_until_ms)
+         SELECT num, 1, 0, ? + num * 1000 FROM burst`
+      : `INSERT INTO transfer_reservations
+           (transfer_id, reservation_id, subject, month_start_ms, bytes, status, created_at_ms, expires_at_ms)
+         SELECT num, num, 'fixture', 0, 1, 'reserving', 0, ? + num * 1000 FROM burst`
+    }`, first);
+    await state.storage.setAlarm(first);
+  });
+  expect(await runDurableObjectAlarm(stub)).toBe(true);
+  let alarms = 0;
+  while (alarms <= 180) {
+    const next = await runInDurableObject(stub, async (_instance, state) => {
+      const row = state.storage.sql.exec<{ count: number; earliest: number | null }>(
+        `SELECT COUNT(*) AS count, MIN(${column}) AS earliest FROM ${table}`
+      ).one();
+      const expired = now < first ? 0 : 1 + Math.floor((now - first) / 1000);
+      expect(row.count).toBe(180 - expired);
+      const due = await state.storage.getAlarm();
+      if (row.earliest === null) expect(due).toBeNull();
+      else {
+        expect(due).toBeGreaterThanOrEqual(row.earliest);
+        expect(due).toBeLessThanOrEqual(row.earliest + 60_000);
+      }
+      return due;
+    });
+    if (next === null) break;
+    expect(next).toBeGreaterThan(now);
+    now = next;
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    alarms++;
+  }
+  expect(alarms).toBe(3);
+});
+
+it("keeps transfer expiry ahead of a mailbox receipt batch", async () => {
+  const mailbox = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName("transfer-deadline"));
+  const now = Date.now();
+  const expires = now + 90_000;
+  await runInDurableObject(mailbox, async (_instance, state) => {
+    state.storage.sql.exec(`INSERT INTO transfers_v2
+      (transfer_id, sender_hash, envelope_json, chunk_sizes_json, available_b64,
+       total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms)
+      VALUES ('active', 'fixture', '{}', '[1]', 'AA', 1, 1, 1, ?)`, expires);
+    state.storage.sql.exec(`INSERT INTO transfer_reservations
+      (transfer_id, reservation_id, subject, month_start_ms, bytes, status, created_at_ms, expires_at_ms)
+      VALUES ('early', 'early', 'fixture', 0, 1, 'reserving', 0, ?),
+             ('late', 'late', 'fixture', 0, 1, 'reserving', 0, ?)`, now + 60_000, now + 120_000);
+    await state.storage.setAlarm(expires);
+  });
+  expect(await runDurableObjectAlarm(mailbox)).toBe(true);
+  await runInDurableObject(mailbox, async (_instance, state) => {
+    expect(await state.storage.getAlarm()).toBe(expires);
+    expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM transfer_reservations").one().count).toBe(2);
+    await state.storage.deleteAlarm();
+  });
+});
+
 it("cleans up local receipts without consulting the registry and preserves the next deadline", async () => {
   const account = env.LEASE_ACCOUNT_DO.get(env.LEASE_ACCOUNT_DO.idFromName("idle-receipts"));
   const next = Date.now() + 120_000;
@@ -58,6 +128,27 @@ it("rearms receipt cleanup even when cancellation happened before the first rese
   expect(await runDurableObjectAlarm(account)).toBe(true);
   await runInDurableObject(account, async (_instance, state) => {
     expect(await state.storage.getAlarm()).toBe(next);
+  });
+});
+
+it("keeps settlement ahead of a receipt batch and preserves unsettled holds", async () => {
+  const account = env.LEASE_ACCOUNT_DO.get(env.LEASE_ACCOUNT_DO.idFromName("quota-deadline"));
+  const now = Date.now();
+  const syncAt = now + 90_000;
+  await runInDurableObject(account, async (_instance, state) => {
+    state.storage.sql.exec(`INSERT INTO leases
+      (lease_id, month_start_ms, expires_at_ms, granted_bytes, closed, next_sync_ms)
+      VALUES ('closed', 0, 0, 1, 1, ?)`, syncAt);
+    state.storage.sql.exec(`INSERT INTO reservations
+      (reservation_id, bytes, releasable, settled, retain_until_ms) VALUES
+      ('early', 1, 0, 0, ?), ('late', 1, 1, 1, ?), ('held', 1, 1, 0, 0)`, now + 60_000, now + 120_000);
+    await state.storage.setAlarm(syncAt);
+  });
+  expect(await runDurableObjectAlarm(account)).toBe(true);
+  await runInDurableObject(account, async (_instance, state) => {
+    expect(await state.storage.getAlarm()).toBe(syncAt);
+    expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM reservations").one().count).toBe(3);
+    await state.storage.deleteAlarm();
   });
 });
 

@@ -14,6 +14,7 @@ const QUOTA_RETRY_MS = 30_000;
 const MAX_GRANT_BYTES = 100 * 1024 * 1024;
 const MAX_LEASE_MS = 10 * 60_000;
 const RETAIN_RECEIPT_MS = 60 * 60_000;
+export const RECEIPT_CLEANUP_WINDOW_MS = 60_000;
 
 interface LeaseReservation {
   reservation_id: string;
@@ -276,7 +277,10 @@ export class LeaseAccountDurableObject extends DurableObject<Env> {
   private deadlines(now: number) {
     return this.sql.exec<{ quota: number | null; cleanup: number | null }>(`
       SELECT MIN(due) AS quota,
-        (SELECT MIN(retain_until_ms) FROM reservations WHERE settled = 1 OR releasable = 0) AS cleanup
+        (SELECT MAX(retain_until_ms) FROM reservations
+         WHERE (settled = 1 OR releasable = 0) AND retain_until_ms <= (
+           SELECT MIN(retain_until_ms) FROM reservations WHERE settled = 1 OR releasable = 0
+         ) + ?) AS cleanup
       FROM (
         SELECT MIN(CASE
           WHEN closed = 0 AND (used_bytes + held_bytes) * 10 >= granted_bytes * 7 THEN 0
@@ -287,7 +291,7 @@ export class LeaseAccountDurableObject extends DurableObject<Env> {
         SELECT next_acquire_ms FROM activity WHERE
           (active_until_ms > ? OR acquire_id IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM leases WHERE closed = 0)
       )
-    `, now).one();
+    `, RECEIPT_CLEANUP_WINDOW_MS, now).one();
   }
 
   private async schedule({ quota, cleanup } = this.deadlines(Date.now())): Promise<void> {

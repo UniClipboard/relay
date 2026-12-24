@@ -163,6 +163,12 @@ cancellation arrived before the first reservation. Only due quota work needs
 the node registry. If the registry cannot provide the node, the account keeps
 its five-second recovery alarm and any pending acquisition ID.
 
+The mailbox and lease account group nearby reservation receipt expirations
+into one cleanup alarm. The last eligible receipt within 60 seconds of the
+earliest one sets the cleanup time. A single receipt keeps its own deadline.
+Transfer expiry, object deletion, notification retries and quota work retain
+their original schedules. Unsettled holds never enter the cleanup batch.
+
 Move a node to **Draining** in Cloud before retiring it. This stops new transfers
 and sender registrations. Existing upload, download, mailbox read, and receipt
 requests continue to use that origin. Disable the node after its transfers and

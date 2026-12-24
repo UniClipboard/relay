@@ -33,7 +33,7 @@ import {
   VERSION,
 } from "./crypto";
 import { timeRelayStep } from "./latency";
-import { leaseAccount } from "./lease-do";
+import { leaseAccount, RECEIPT_CLEANUP_WINDOW_MS } from "./lease-do";
 import type { ReserveQuotaResult } from "./quota-do";
 import {
   hasS3Profile,
@@ -608,14 +608,18 @@ export class MailboxDurableObject extends DurableObject<Env> {
            (SELECT MIN(expires_at_ms) FROM transfers_v2) AS t,
            (SELECT MAX(expires_at_ms) FROM nonces) AS n,
            (SELECT MIN(next_attempt_ms) FROM fallback_cleanup) AS f,
-           (SELECT MIN(expires_at_ms) FROM transfer_reservations WHERE expires_at_ms > 0) AS r,
+           (SELECT MAX(expires_at_ms) FROM transfer_reservations
+            WHERE expires_at_ms > 0 AND expires_at_ms <= (
+              SELECT MIN(expires_at_ms) FROM transfer_reservations WHERE expires_at_ms > 0
+            ) + ?) AS r,
            (SELECT MIN(CASE
              WHEN next_attempt_ms IS NOT NULL THEN next_attempt_ms
              WHEN terminal = 1 THEN retain_until_ms
              ELSE expires_at_ms END) FROM reserved_transfers) AS rt,
            (SELECT MIN(expires_at_ms) FROM reserved_cancellations) AS rc,
            (SELECT MIN(expires_at_ms) FROM shared_batches) AS sb,
-           (SELECT MIN(expires_at_ms) FROM shared_receipts) AS sr`
+           (SELECT MIN(expires_at_ms) FROM shared_receipts) AS sr`,
+        RECEIPT_CLEANUP_WINDOW_MS
       )
       .one();
     for (const v of [row.t, row.n, row.f, row.r, row.rt, row.rc, row.sb, row.sr]) {
@@ -1579,7 +1583,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const sender = this.readSender(delivery.token_hash);
     if (!sender || transfer.total_ciphertext_bytes > this.effectiveSenderMaxBytes(sender, accountMax) ||
         this.getTransfer(id) || this.getReservedTransfer(id) || this.deletingTransfers.has(id) ||
-        this.ctx.storage.sql.exec("SELECT 1 FROM transfer_reservations WHERE transfer_id = ?", id).toArray().length > 0 ||
+        this.ctx.storage.sql.exec(
+          "SELECT 1 FROM transfer_reservations WHERE transfer_id = ? AND (expires_at_ms = 0 OR expires_at_ms > ?)",
+          id, now
+        ).toArray().length > 0 ||
         this.activeTransferCount() >= this.maxTransfers) return false;
 
     this.setMailboxId(mailboxId);
