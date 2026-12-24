@@ -51,8 +51,10 @@ acceleration on the bucket for client transfers.
 
 The [entrypoint](start.sh) validates the bucket name including its application
 ID. It checks the regional bucket hostname from inside the container. Startup
-requires only private or shared IPv4 answers (RFC 1918 or RFC 6598). Empty,
-public and mixed answers stop startup. Use the same-region Tencent resolver.
+accepts private and shared IPv4 answers (RFC 1918 and RFC 6598) and the
+Shanghai COS service address `169.254.0.47` observed on `sha`. Any other
+link-local address, any public answer or an empty result stops startup.
+Use the same-region Tencent resolver.
 Keep that resolver in place throughout the deployment. This check runs at
 startup. Workerd uses the hostname for DNS and TLS, without pinning an IP.
 

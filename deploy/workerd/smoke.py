@@ -77,8 +77,6 @@ def run(image, previous_image):
         env_file.write_text("".join(f"{name}={value}\n" for name, value in values.items()))
         # Exercise the private DNS startup guard without consulting the public resolver.
         override = root / "fixture.yaml"
-        override.write_text("services:\n  relay:\n    extra_hosts:\n"
-                            "      - fixture-1250000000.cos.ap-shanghai.myqcloud.com=10.0.0.10\n")
         compose_args = ("compose", "--env-file", "/dev/null", "--project-name", project,
                         "-f", str(root / "compose.yaml"), "-f", str(override))
         env = dict(os.environ, RELAY_CN_ORIGIN=f"https://{ORIGIN}", RELAY_CN_PORT="0")
@@ -90,7 +88,11 @@ def run(image, previous_image):
             docker("run", "--rm", "--pull=never", "--user", "0", "--network", "none",
                    "-v", f"{root / 'state'}:/state", "--entrypoint", args[0], image, *args[1:])
 
-        def start(ref):
+        def start(ref, address):
+            override.write_text("services:\n  relay:\n    extra_hosts:\n"
+                                f'      fixture-1250000000.cos.ap-shanghai.myqcloud.com: "{address}"\n')
+            if compose(ref, "config", "--services") != "relay":
+                raise RuntimeError("Expected a single relay service")
             compose(ref, "up", "-d", "--no-build", "--pull", "never", "--force-recreate")
             container = compose(ref, "ps", "-q", "relay")
             image_id = docker("image", "inspect", "--format", "{{.Id}}", ref)
@@ -111,9 +113,7 @@ def run(image, previous_image):
 
         try:
             state_directory("/usr/bin/install", "-d", "-m", "700", "-o", "65532", "-g", "65532", "/state/workerd")
-            if compose(previous_image, "config", "--services") != "relay":
-                raise RuntimeError("Expected a single relay service")
-            before, port, previous_id = start(previous_image)
+            before, port, previous_id = start(previous_image, "10.0.0.10")
             registration = {
                 "node_id": "relay-cn-smoke",
                 "origin": f"https://{ORIGIN}",
@@ -124,7 +124,7 @@ def run(image, previous_image):
             expect(request(port, endpoint, "invalid", registration), (401, {"error": "unauthorized"}), "management authorization")
             expect(request(port, endpoint, key, registration), (200, {"registered": True}), "register node")
 
-            after, port, image_id = start(image)
+            after, port, image_id = start(image, "169.254.0.47")
             if before == after:
                 raise RuntimeError("Expected container replacement")
             node = {"node_id": registration["node_id"], "enabled": False, "draining": False, "revision": 1}
