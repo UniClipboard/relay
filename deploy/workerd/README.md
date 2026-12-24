@@ -39,11 +39,32 @@ install -m 0600 deploy/workerd/relay.env.example /opt/unic-relay-cn/relay.env
 Fill in `relay.env` on the host with the management key and the scoped COS
 credentials. Keep the file root-owned with mode `0600` or `0400`. The COS bucket
 must be private and support PUT, HEAD, copy, GET, and delete on the configured
-prefix. Set a lifecycle rule for old objects on that prefix. Keep
-`S3_CN_FORCE_PATH_STYLE=false` for the default COS virtual-hosted endpoints.
-Set `S3_CN_PUBLIC_ENDPOINT` to an enabled COS acceleration endpoint or leave it
-empty to use the regional endpoint for client grants. Workerd can reach public
-addresses only and uses its public CA trust for outbound TLS.
+prefix. Set a lifecycle rule for old objects on that prefix. Enable COS
+acceleration on the bucket for client transfers.
+
+| Setting | Managed Shanghai node |
+| --- | --- |
+| `S3_CN_ENDPOINT` | `https://cos.ap-shanghai.myqcloud.com` for HEAD, conditional copy, server uploads and DELETE |
+| `S3_CN_PUBLIC_ENDPOINT` | `https://cos.accelerate.myqcloud.com` for client PUT and GET grants |
+| `S3_CN_REGION` | `ap-shanghai` for both signatures |
+| `S3_CN_FORCE_PATH_STYLE` | `false` to address the bucket by virtual host |
+
+The [entrypoint](start.sh) validates the bucket name including its application
+ID. It checks the regional bucket hostname from inside the container. Startup
+requires only private or shared IPv4 answers (RFC 1918 or RFC 6598). Empty,
+public and mixed answers stop startup. Use the same-region Tencent resolver.
+Keep that resolver in place throughout the deployment. This check runs at
+startup. Workerd uses the hostname for DNS and TLS, without pinning an IP.
+
+The [Workerd configuration](relay.capnp) gives `S3_CN_SERVICE` one HTTPS
+destination, the Shanghai bucket on port 443. The request Host, TLS name
+and signed host must match. Redirects are disabled. Ordinary `fetch`, including
+Cloud calls, keeps the public-only network policy. Never add a blanket
+private network allowance.
+
+For existing installations, follow the [managed upgrade](../../docs/relay-34.md#managed-host-migration).
+The managed deploy script checks the effective Compose endpoints before
+pulling an image. Install the reviewed script on the host when updating it.
 
 To use a published `linux/amd64` image, set `RELAY_CN_IMAGE` in the non-secret
 Compose `.env` file to `ghcr.io/uniclipboard/relay-cn-workerd@sha256:<digest>`.
@@ -101,8 +122,39 @@ access_log off;
 
 Use `curl --fail --silent --show-error https://relay.unic.z2blog.com/healthz` on
 the managed node to check the public route. The production deploy script also
-checks it from `sha`. `/healthz` reports the configured profile. A test client
-transfer verifies COS credentials, quota, and WebSocket delivery.
+checks it from `sha`. `/healthz` reports the configured profile. Use the
+[independent Relay probes](../monitoring/README.md) to verify the full transfer.
+
+## Isolated storage acceptance
+
+Build the image above. Use Go from `go.mod`, Python 3.10+, Docker and OpenSSL
+with `req -addext` support. Docker needs permission to set ownership on bind
+mounts. Make the pinned Node builder image available in the local image
+store. Run from the repository root.
+
+```sh
+umask 077
+python3 deploy/workerd/smoke.py unic-relay-cn-workerd:local > relay-cn-smoke.json
+python3 e2e/relay-monitor/standalone.py unic-relay-cn-workerd:local > relay-cn-storage.json
+```
+
+The first command starts a separate Compose project on a random loopback
+port. It checks the exact image, account, endpoints and `cn` profile.
+It then replaces the container against the same SQLite directory and
+updates the registered node. Pass `--previous-image <local-image>` to
+populate SQLite using an older image. GitHub Actions uploads this receipt
+before publishing the image.
+
+The second command uses an internal Docker network without published ports.
+Pass `--subnet` with an unused private subnet if Docker has exhausted its
+default pools. The test generates a temporary CA, a synthetic access key,
+an in-memory COS service and a temporary SQLite store. It uses the packaged
+Worker and the real probe. It verifies both hostnames, TLS SNI, signatures,
+conditional copies, decryption, ACK and object deletion. Negative controls
+remove the binding or present a certificate for the wrong hostname. Both
+must fail commit without publishing a download. The test discards all local
+state on exit. Keep the JSON receipts. Run the [two-node drill](../monitoring/README.md#isolated-drill)
+to verify quota, fault handling and alerts separately.
 
 ## Enable GitHub Actions deployment to sha
 
@@ -268,19 +320,3 @@ Changes to the host script or Compose file are reviewed and installed by the
 host administrator. The CI credential only selects a build from GHCR for
 current `main`. This keeps arbitrary workflow commands and configuration
 changes outside the SSH deployment interface.
-
-## Isolated verification
-
-Use Python 3 and a local Docker Engine with permission to set ownership on bind
-mounts. Run the smoke test against the image before you publish or deploy it:
-
-```sh
-python3 deploy/workerd/smoke.py unic-relay-cn-workerd:local > relay-cn-smoke.json
-```
-
-The smoke test starts a separate Compose project on a random loopback port,
-checks the exact running image and configured `cn` profile, and replaces the
-container against the same SQLite directory. It confirms the registered node
-can still accept a state update. Use `--previous-image <local-image>` to populate
-the initial SQLite state with an older image. GitHub Actions uploads the JSON
-result from this test before publishing the image.
