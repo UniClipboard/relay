@@ -39,8 +39,8 @@ def require(ok, stage):
 def wait_for(ready, stage, seconds=60):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        if ready():
-            return
+        if result := ready():
+            return result
         time.sleep(2 if seconds > 100 else 0.2)
     raise RuntimeError("Timed out waiting for " + stage)
 
@@ -128,6 +128,15 @@ class Fixture:
 
     def start(self):
         self.probe = launch(self.stack, self.binary, self.directory, self.name, str(self.port))
+
+    def clean_state(self, seconds=20):
+        # Stopping the scheduler can leave a scrape finishing its bounded cleanup.
+        def settled():
+            state = self.control("/state")
+            if state["objects"]["total"] == 0 and state["held_bytes"] == 0:
+                return state
+
+        return wait_for(settled, self.name + " storage and quota cleanup", seconds)
 
     def run(self, fault="none"):
         self.control("/fault/" + fault)
@@ -301,8 +310,7 @@ def exercise(scratch, stack, fixtures, result, full):
     require(query('min(relay_probe_success)') == [1], "Incomplete recovery")
     stop(scheduler)
     for name, fixture in fixtures.items():
-        state = fixture.control("/state")
-        require(state["objects"]["total"] == 0 and state["held_bytes"] == 0, "Storage leaked during the drill")
+        state = fixture.clean_state()
         result["nodes"][name]["final_objects"] = state["objects"]
         result["nodes"][name]["final_held_bytes"] = state["held_bytes"]
 
