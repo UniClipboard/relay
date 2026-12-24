@@ -22,7 +22,6 @@ import {
   validTransferId,
   VERSION,
 } from "./crypto";
-import { leaseAccount } from "./lease-do";
 import { getNodeRegistry, handleNodeRegistration } from "./node-registration";
 import {
   type AccountProjectionEvent,
@@ -784,13 +783,27 @@ export default {
       if (url.pathname === "/_internal/registration" || url.pathname === "/_internal/registration/state") {
         return await handleNodeRegistration(request, env, url.pathname.endsWith("/state"));
       }
-      const registration = env.RELAY_MANAGEMENT_KEY?.trim()
-        ? await getNodeRegistry(env).getAdmissionState()
-        : null;
-      const legacyBootstrap = registration?.awaitingFirstState === true &&
-        env.RELAY_ALLOW_LEGACY_BOOTSTRAP === "true" &&
+      const prefix = "/v1/relay/mailboxes/";
+      const rawParts = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length).split("/") : [];
+      const isMailboxRead = request.method === "GET" && rawParts.length === 2 &&
+        (rawParts[1] === "events" || rawParts[1] === "transfers");
+      if (isMailboxRead && rawParts[1] === "events" && request.headers.get("Upgrade")?.trim().toLowerCase() !== "websocket") {
+        return Response.json(
+          { error: "upgrade_required", message: "SSE is disabled; upgrade to WebSocket" },
+          { status: 426, headers: { Upgrade: "websocket" } }
+        );
+      }
+
+      const managed = Boolean(env.RELAY_MANAGEMENT_KEY?.trim());
+      const canBootstrap = managed && env.RELAY_ALLOW_LEGACY_BOOTSTRAP === "true" &&
         url.origin === env.RELAY_ORIGIN &&
         Boolean(env.CLOUD_VERIFY_URL?.trim() && env.CLOUD_VERIFY_SECRET?.trim());
+      const presentedKey = request.headers.get(ACCESS_KEY_HEADER);
+      if (isMailboxRead && canBootstrap && !presentedKey) {
+        return Response.json({ error: "unauthorized" }, { status: 401 });
+      }
+      const registration = managed ? await getNodeRegistry(env).getAdmissionState() : null;
+      const legacyBootstrap = registration?.awaitingFirstState === true && canBootstrap;
       const useOfficialNode = registration !== null && !legacyBootstrap;
       if (useOfficialNode && url.pathname.startsWith("/_internal/")) {
         return Response.json({ error: "not_found" }, { status: 404 });
@@ -812,8 +825,6 @@ export default {
         return handleAuthorityActivate(request, env);
       }
 
-      const prefix = "/v1/relay/mailboxes/";
-      const rawParts = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length).split("/") : [];
       const isSharedTransfer = rawParts[1] === "shared-transfers";
       const isSharedCreate = isSharedTransfer && request.method === "POST" && rawParts.length === 2;
       const isReservedCreate = request.method === "POST" && rawParts.length === 2 && rawParts[1] === "reserved-transfers";
@@ -822,14 +833,6 @@ export default {
         : null;
       const isCreateTransfer = request.method === "POST" && rawParts.length === 2 &&
         (rawParts[1] === "transfers" || isReservedCreate || isSharedCreate);
-      const isEventsStream = request.method === "GET" && rawParts.length === 2 && rawParts[1] === "events";
-
-      if (isEventsStream && request.headers.get("Upgrade")?.trim().toLowerCase() !== "websocket") {
-        return Response.json(
-          { error: "upgrade_required", message: "SSE is disabled; upgrade to WebSocket" },
-          { status: 426, headers: { Upgrade: "websocket" } }
-        );
-      }
 
       const node = useOfficialNode ? registration.node : null;
       if (useOfficialNode && (!node || (!node.enabled && !node.draining) || node.origin !== url.origin)) {
@@ -863,16 +866,10 @@ export default {
         }
       }
 
-      const presentedKey = request.headers.get(ACCESS_KEY_HEADER);
       const authResult =
         authority && authority.auth_source === "local"
           ? await verifyLocalAccessKey(presentedKey, env)
-          : await verifyCloudAccessKey(presentedKey, env, node ? {
-              node,
-              onVerified: (subject, keyHash) => {
-                if (!node.draining && ctx) ctx.waitUntil(leaseAccount(env, subject).warm(subject, keyHash).catch(() => undefined));
-              },
-            } : undefined);
+          : await verifyCloudAccessKey(presentedKey, env, node ? { node } : undefined);
       if (!authResult.allowed) {
         return Response.json(
           { error: authResult.error ?? "unauthorized" },

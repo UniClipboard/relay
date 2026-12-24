@@ -33,7 +33,7 @@ import {
   VERSION,
 } from "./crypto";
 import { timeRelayStep } from "./latency";
-import { leaseAccount } from "./lease-do";
+import { leaseAccount, RECEIPT_CLEANUP_WINDOW_MS } from "./lease-do";
 import type { ReserveQuotaResult } from "./quota-do";
 import {
   hasS3Profile,
@@ -69,10 +69,12 @@ const DEFAULT_MAX_TTL_SEC = 1800;
 const DEFAULT_MAX_SENDERS = 64;
 const DEFAULT_MAX_TRANSFERS = 32;
 const DEFAULT_EVENT_BUFFER = 128;
+const NONCE_CLEANUP_WINDOW_MS = 60_000;
 const MAX_INLINE_UPLOAD_URLS = 16;
 const OFFICIAL_RELAY_ORIGIN = "https://relay.uniclipboard.app";
 const FALLBACK_UPLOAD_BUDGET = 4 * (MAX_CHUNK_SIZE + GCM_TAG_SIZE);
 const FALLBACK_CLEANUP_RETRY_MS = 60_000;
+const MISSING_OBJECT_PROBE_MS = 15 * 60_000;
 const FALLBACK_CLEANUP_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const RESERVED_UPLOAD_CLEANUP_GRACE_MS = 60_000;
 const NOTIFICATION_RETRY_MS = 1_000;
@@ -583,7 +585,11 @@ export class MailboxDurableObject extends DurableObject<Env> {
   }
 
   private setMailboxId(mailboxId: string): void {
-    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('mailbox_id', ?)", mailboxId);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO meta (k, v) VALUES ('mailbox_id', ?)
+       ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE meta.v <> excluded.v`,
+      mailboxId
+    );
   }
 
   private getMailboxId(): string | null {
@@ -591,7 +597,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     return rows.length > 0 ? rows[0].v : null;
   }
 
-  private async scheduleNextAlarm(): Promise<void> {
+  private async scheduleNextAlarm(scheduled: number | null = null): Promise<void> {
     const candidates: number[] = [];
     const row = this.ctx.storage.sql
       .exec<{
@@ -606,19 +612,27 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }>(
         `SELECT
            (SELECT MIN(expires_at_ms) FROM transfers_v2) AS t,
-           (SELECT MIN(expires_at_ms) FROM nonces) AS n,
+           (SELECT MAX(expires_at_ms) FROM nonces) AS n,
            (SELECT MIN(next_attempt_ms) FROM fallback_cleanup) AS f,
-           (SELECT MIN(expires_at_ms) FROM transfer_reservations WHERE expires_at_ms > 0) AS r,
+           (SELECT MAX(expires_at_ms) FROM transfer_reservations
+            WHERE expires_at_ms > 0 AND expires_at_ms <= (
+              SELECT MIN(expires_at_ms) FROM transfer_reservations WHERE expires_at_ms > 0
+            ) + ?) AS r,
            (SELECT MIN(CASE
              WHEN next_attempt_ms IS NOT NULL THEN next_attempt_ms
              WHEN terminal = 1 THEN retain_until_ms
              ELSE expires_at_ms END) FROM reserved_transfers) AS rt,
            (SELECT MIN(expires_at_ms) FROM reserved_cancellations) AS rc,
            (SELECT MIN(expires_at_ms) FROM shared_batches) AS sb,
-           (SELECT MIN(expires_at_ms) FROM shared_receipts) AS sr`
+           (SELECT MIN(expires_at_ms) FROM shared_receipts) AS sr`,
+        RECEIPT_CLEANUP_WINDOW_MS
       )
       .one();
-    for (const v of [row.t, row.n, row.f, row.r, row.rt, row.rc, row.sb, row.sr]) {
+    if (row.n !== null) {
+      const latest = row.n + NONCE_CLEANUP_WINDOW_MS;
+      candidates.push(scheduled !== null && scheduled >= row.n ? Math.min(scheduled, latest) : latest);
+    }
+    for (const v of [row.t, row.f, row.r, row.rt, row.rc, row.sb, row.sr]) {
       if (v !== null) candidates.push(v);
     }
     if (this.notificationWebSockets().length > 0) {
@@ -634,8 +648,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
       await this.ctx.storage.deleteAlarm();
       return;
     }
-    const earliest = Math.min(...candidates);
-    await this.ctx.storage.setAlarm(Math.max(earliest, Date.now()));
+    const earliest = Math.max(Math.min(...candidates), Date.now());
+    if (earliest !== scheduled) await this.ctx.storage.setAlarm(earliest);
   }
 
   private sweepExpiredReservations(nowMs: number): void {
@@ -707,11 +721,12 @@ export class MailboxDurableObject extends DurableObject<Env> {
       nowMs
     ).toArray();
     if (due.length === 0) return;
+    const retryAt = nowMs + FALLBACK_CLEANUP_RETRY_MS;
     this.ctx.storage.transactionSync(() => {
-      for (const { object_key } of due) {
+      for (const { object_key, deadline_ms } of due) {
         this.ctx.storage.sql.exec(
           "UPDATE fallback_cleanup SET next_attempt_ms = ? WHERE object_key = ?",
-          nowMs + FALLBACK_CLEANUP_RETRY_MS,
+          deadline_ms > nowMs ? Math.min(retryAt, deadline_ms) : retryAt,
           object_key
         );
       }
@@ -724,7 +739,19 @@ export class MailboxDurableObject extends DurableObject<Env> {
       if (!s3) return;
       try {
         // A missing object can still appear after the storage request timed out.
-        if (nowMs < deadline_ms && !await s3.headObject(key)) return;
+        if (nowMs < deadline_ms && !await s3.headObject(key)) {
+          if (deadline_ms > retryAt) {
+            const latest = nowMs + MISSING_OBJECT_PROBE_MS;
+            this.ctx.storage.sql.exec(
+              `UPDATE fallback_cleanup SET next_attempt_ms = MIN(deadline_ms, COALESCE((
+                 SELECT MAX(next_attempt_ms) FROM fallback_cleanup WHERE next_attempt_ms BETWEEN ? AND ?
+               ), ?))
+               WHERE object_key = ? AND storage_profile = ? AND deadline_ms = ? AND next_attempt_ms = ?`,
+              latest - FALLBACK_CLEANUP_RETRY_MS, latest, latest, key, storage_profile, deadline_ms, retryAt
+            );
+          }
+          return;
+        }
         await s3.deleteObject(key);
         this.clearFallbackCleanup(key);
       } catch {
@@ -936,6 +963,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       return jsonErr(401, "unauthorized");
     }
 
+    const scheduled = await this.ctx.storage.getAlarm();
     this.ctx.storage.sql.exec("DELETE FROM nonces WHERE expires_at_ms <= ?", nowMs);
     const dup = this.ctx.storage.sql.exec<{ nonce: string }>("SELECT nonce FROM nonces WHERE nonce = ?", nonce).toArray();
     if (dup.length > 0) {
@@ -946,7 +974,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       nonce,
       nowMs + NONCE_REPLAY_WINDOW_MS
     );
-    await this.scheduleNextAlarm();
+    await this.scheduleNextAlarm(scheduled);
     return null;
   }
 
@@ -1253,21 +1281,16 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }
     }
 
-    const exists = this.ctx.storage.sql
-      .exec<{ token_hash: string }>("SELECT token_hash FROM senders WHERE token_hash = ?", tokenHash)
-      .toArray();
-    if (exists.length === 0) {
+    const existing = this.readSender(tokenHash);
+    if (!existing) {
       const count = this.ctx.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM senders").one().c;
       if (count >= this.maxSenders) {
         return jsonErr(429, "too_many_senders");
       }
+      this.ctx.storage.sql.exec("INSERT INTO senders (token_hash, max_bytes) VALUES (?, ?)", tokenHash, maxBytes);
+    } else if (existing.max_bytes !== maxBytes) {
+      this.ctx.storage.sql.exec("UPDATE senders SET max_bytes = ? WHERE token_hash = ?", maxBytes, tokenHash);
     }
-
-    this.ctx.storage.sql.exec(
-      "INSERT OR REPLACE INTO senders (token_hash, max_bytes) VALUES (?, ?)",
-      tokenHash,
-      maxBytes
-    );
     return new Response(null, { status: 204 });
   }
 
@@ -1579,7 +1602,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const sender = this.readSender(delivery.token_hash);
     if (!sender || transfer.total_ciphertext_bytes > this.effectiveSenderMaxBytes(sender, accountMax) ||
         this.getTransfer(id) || this.getReservedTransfer(id) || this.deletingTransfers.has(id) ||
-        this.ctx.storage.sql.exec("SELECT 1 FROM transfer_reservations WHERE transfer_id = ?", id).toArray().length > 0 ||
+        this.ctx.storage.sql.exec(
+          "SELECT 1 FROM transfer_reservations WHERE transfer_id = ? AND (expires_at_ms = 0 OR expires_at_ms > ?)",
+          id, now
+        ).toArray().length > 0 ||
         this.activeTransferCount() >= this.maxTransfers) return false;
 
     this.setMailboxId(mailboxId);

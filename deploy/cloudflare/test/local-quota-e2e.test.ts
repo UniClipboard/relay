@@ -129,6 +129,7 @@ describe("Official Relay Local Projection, Authority Handoff & Atomic Quota E2E"
       fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
         const req = input instanceof Request ? input : new Request(input, init);
         const pathname = new URL(req.url).pathname;
+        expect(req.headers.get("Host")).toBe(new URL(MOCK_CLOUD_VERIFY_URL).host);
         if (pathname === "/api/relay/v2/keys/verify") {
           cloudVerifyCalls++;
           if (!cloudVerifyHandler) throw new Error("uc-cloud unreachable");

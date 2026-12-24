@@ -105,10 +105,12 @@ the reservation. Deploy the compatible Cloud verifier and its migration before
 deploying this Worker.
 
 The official production Worker uses the `CLOUD_VERIFY_SERVICE` HTTP service
-binding to call `uc-cloud` for both verification and quota reservations. The
-binding uses the same URL path, bearer secret, request body, and response
-handling. Deployments without the binding call `CLOUD_VERIFY_URL` over HTTP
-as before. A failed call over the binding follows the existing error path.
+binding to call `uc-cloud` for verification, reservations, leases and
+settlements. Relay sets `Host` from the destination URL, including any
+non-default port. This keeps same-origin middleware rewrites inside Cloud.
+The binding preserves the URL path, credentials, payload, timeout and redirect
+policy. Deployments without the binding continue to use HTTP. A failed bound
+call never triggers an additional public fetch from Relay.
 
 #### Registered Official Nodes
 
@@ -126,6 +128,37 @@ confirmed lifecycle update. This requires the existing Cloud verification
 URL and secret. Once a revision is recorded, the node follows its registered
 state across Worker restarts and credential decryption failures.
 
+The Worker rejects non-WebSocket `GET /events` requests with `426` before
+looking up node state. On the canonical global origin with legacy bootstrap
+configured, both admission paths require a relay key. A missing key on a
+mailbox listing or WebSocket upgrade therefore returns `401` before the
+lifecycle lookup, even if that node is disabled. Requests with a key still
+check the current node state. Anonymous self-hosted deployments are unaffected.
+
+Authentication alone does not start a quota lease. The first new transfer
+reservation records account activity and schedules background acquisition.
+A sender with no active grant reserves synchronously through Cloud.
+
+Polling and repeated sender registration leave the stored mailbox ID and
+sender limit untouched when their values match, even after object eviction.
+Each verified owner request removes expired nonces before checking for
+reuse and stores the new nonce for the full 120-second window. An idle
+mailbox cleans up within 60 seconds of the last nonce expiry. Polls read
+the scheduled alarm and reuse it when it falls within this window, even
+after eviction. Earlier transfer, notification and accounting deadlines
+still take precedence.
+
+Cleanup of uncertain uploads keeps the initial check and the final deletion
+deadline. After storage confirms that an object is absent, the mailbox groups
+the next check with an existing alarm for object cleanup 14 to 15 minutes
+away, or schedules it in 15 minutes. The guard deadline takes precedence.
+A late write can therefore remain for up to 15 minutes before the next
+scheduled check. The mailbox arms a one-minute recovery attempt before
+contacting storage and only extends it on a confirmed miss. Errors and
+in-flight writes keep the short retry. A miss costs an extra indexed update,
+but avoids repeated probes throughout the 24-hour guard window. Each pass
+still handles at most 32 keys.
+
 The registered Worker uses the node bearer and `X-Relay-Node-Id` when authenticating
 device credentials and manual keys against Cloud. Positive decisions expire
 within the configured cache TTL, five minutes, or the credential expiry,
@@ -141,6 +174,27 @@ renewal when usage and holds reach 70% of the grant. A transfer that does not fi
 in an active lease uses one full synchronous reservation. A confirmed quota
 denial returns `429 monthly_quota_exceeded`. An unavailable Cloud returns
 `503 quota_unavailable` when local admission cannot proceed.
+
+Receipt cleanup runs locally and schedules the next deadline even if a
+cancellation arrived before the first reservation. Only due quota work needs
+the node registry. If the registry cannot provide the node, the account keeps
+its five-second recovery alarm and any pending acquisition ID.
+
+The mailbox and lease account group nearby reservation receipt expirations
+into one cleanup alarm. The last eligible receipt within 60 seconds of the
+earliest one sets the cleanup time. A single receipt keeps its own deadline.
+Transfer expiry, object deletion, notification retries and quota work retain
+their original schedules. Unsettled holds never enter the cleanup batch.
+
+For a rollback after receipt batching has run, keep the expiry check in
+`publishSharedReceipt` on every recipient mailbox. An expired direct
+reservation can remain until the next cleanup. Older code treats that row
+as a live conflict and permanently excludes the recipient from the batch.
+Restore the earlier scheduling code if necessary, while keeping the reader
+that blocks only reservations with a zero or future expiry. Before rollout,
+run `npm test -- test/api.test.ts -t 'shares one charged object.*reservation expiry'` with the
+current tests against the rollback build. The `reservation expiry` case
+must deliver to the expired reservation's recipient and reject the live one.
 
 Move a node to **Draining** in Cloud before retiring it. This stops new transfers
 and sender registrations. Existing upload, download, mailbox read, and receipt
@@ -244,6 +298,14 @@ entry. The shared payload is removed once all admitted
 entries have ended, or when it expires. Each download still transfers a
 separate copy over the network. Clients and Relays without the shared capability
 use the existing per-recipient protocol.
+
+Commit deletes the staging object after copying it to an immutable key.
+A sender can still hold a valid PUT grant for that staging key. Even after
+every recipient acknowledges the transfer, the mailbox checks the staging
+key one minute after transfer expiry and guards against late writes for
+another 24 hours. An isolated key that stays absent throughout this window
+requires 96 probes and one final deletion. The guard does not retain the
+committed payload.
 
 ### Production Secrets & Dry Run
 

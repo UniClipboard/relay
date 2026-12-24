@@ -165,7 +165,6 @@ export async function verifyCloudAccessKey(
     nowMs?: number;
     fetchFn?: typeof fetch;
     node?: OfficialRelayNode;
-    onVerified?: (subject: string, keyHash: string) => void;
   }
 ): Promise<AccessKeyResult> {
   const node = options?.node;
@@ -277,13 +276,18 @@ export async function verifyCloudAccessKey(
     ...(node && { nodeDraining: parsed.node_draining === true }),
   };
   setCachedCloudDecision(cacheKey, allowed, Math.min(nowMs + cacheTtlSec * 1000, validUntil), nowMs);
-  if (subject && !allowed.nodeDraining) options?.onVerified?.(subject, keyHash);
   return allowed;
 }
 
 export function cloudFetcher(env: AuthEnv): typeof fetch {
   const service = env.CLOUD_VERIFY_SERVICE;
-  return service ? (input, init) => service.fetch(input, init) : fetch;
+  if (!service) return fetch;
+  return (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    headers.set("Host", url.host);
+    return service.fetch(input, { ...init, headers });
+  };
 }
 
 function cloudRelayHeaders(secret: string, nodeId?: string): Record<string, string> {

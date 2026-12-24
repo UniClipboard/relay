@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import vector from "../../../vectors/hybrid-relay-v1.json";
 import {
@@ -11,6 +11,7 @@ import {
   encodeSingleFrame,
   type Envelope,
   hexToBytes,
+  NONCE_REPLAY_WINDOW_MS,
   ownerAuthPayload,
   sha256,
   tokenHashHex,
@@ -115,10 +116,11 @@ describe("WebSocket Hibernation Events API", () => {
     vi.restoreAllMocks();
   });
 
-  it("rejects non-WebSocket GET /events at Worker edge with 426 without returning 401 or waking Mailbox DO", async () => {
+  it("rejects non-WebSocket GET /events with 426 before any official node lookup", async () => {
     const owner = await generateOwner();
     const eventsPath = `/v1/relay/mailboxes/${owner.mailboxId}/events`;
-    const gatedEnv: Env = { ...env, RELAY_ACCESS_KEY: "secret-relay-key" };
+    const gatedEnv: Env = { ...env, RELAY_MANAGEMENT_KEY: "test-management-key-for-official-relay" };
+    const registry = vi.spyOn(gatedEnv.NODE_REGISTRATION_DO, "get");
     const getSpy = vi.spyOn(gatedEnv.MAILBOX_DO, "get");
 
     // 1. Plain SSE request without auth headers or relay key -> 426 (never 401) and zero DO calls.
@@ -134,13 +136,205 @@ describe("WebSocket Hibernation Events API", () => {
     const wrongUpgrade = await worker.fetch(
       new Request(`${ORIGIN}${eventsPath}?inline=1`, {
         method: "GET",
-        headers: { Upgrade: "h2c" },
+        headers: { Upgrade: "h2c", "X-Unic-Relay-Key": "test-relay-key" },
       }),
       gatedEnv
     );
     expect(wrongUpgrade.status).toBe(426);
     expect(wrongUpgrade.headers.get("Upgrade")).toBe("websocket");
+    const selfHosted = await worker.fetch(new Request(ORIGIN + eventsPath), {
+      ...env, RELAY_ACCESS_KEY: "test-relay-key",
+    });
+    expect(selfHosted.status).toBe(426);
+    const alternate = await worker.fetch(new Request("https://other.example" + eventsPath), {
+      ...gatedEnv, RELAY_ORIGIN: ORIGIN, RELAY_ALLOW_LEGACY_BOOTSTRAP: "true",
+      CLOUD_VERIFY_URL: "https://cloud.example/verify", CLOUD_VERIFY_SECRET: "test-secret",
+    });
+    expect(alternate.status).toBe(426);
     expect(getSpy).not.toHaveBeenCalled();
+    expect(registry).not.toHaveBeenCalled();
+  });
+
+  it("rejects keyless official mailbox reads before storage and accepts a corrected request immediately", async () => {
+    const origin = "https://relay.example";
+    const owner = await generateOwner(origin);
+    const path = `/v1/relay/mailboxes/${owner.mailboxId}`;
+    const verify = vi.fn(async () => Response.json({ allowed: true, subject: "test-account" }));
+    const bindings: Env = {
+      ...env,
+      RELAY_ORIGIN: origin,
+      RELAY_MANAGEMENT_KEY: "test-management-key-for-official-relay",
+      RELAY_ALLOW_LEGACY_BOOTSTRAP: "true",
+      CLOUD_VERIFY_URL: "https://cloud.example/verify",
+      CLOUD_VERIFY_SECRET: "test-secret",
+      CLOUD_VERIFY_SERVICE: { fetch: verify } as unknown as Fetcher,
+    };
+    const registry = vi.spyOn(env.NODE_REGISTRATION_DO, "get");
+    const authority = vi.spyOn(env.AUTHORITY_DO, "get");
+    const mailbox = vi.spyOn(env.MAILBOX_DO, "get");
+    const leases = vi.spyOn(env.LEASE_ACCOUNT_DO, "get");
+    const list = `${path}/transfers`;
+    const headers = await signOwnerHeaders(owner, "GET", list, undefined, undefined, origin);
+    const events = `${path}/events?inline=1`;
+    const upgrade = await signOwnerHeaders(owner, "GET", events, undefined, undefined, origin);
+    for (const request of [
+      new Request(origin + list, { headers }),
+      new Request(origin + events, { headers: { ...upgrade, Upgrade: "WebSocket" } }),
+    ]) {
+      const response = await worker.fetch(request, bindings);
+      expect(response.status).toBe(401);
+      expect(await response.json()).toEqual({ error: "unauthorized" });
+    }
+    expect(registry).not.toHaveBeenCalled();
+    expect(authority).not.toHaveBeenCalled();
+    expect(mailbox).not.toHaveBeenCalled();
+    expect(leases).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
+
+    const corrected = await worker.fetch(new Request(origin + list, {
+      headers: { ...headers, "X-Unic-Relay-Key": "test-corrected-key" },
+    }), bindings);
+    expect(corrected.status).toBe(200);
+    expect(registry).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(mailbox).toHaveBeenCalledTimes(1);
+    expect((await worker.fetch(new Request(`https://other.example${list}`), bindings)).status).toBe(503);
+    expect((await worker.fetch(new Request(origin + list), { ...bindings, CLOUD_VERIFY_SECRET: "" })).status).toBe(503);
+    expect((await worker.fetch(new Request(origin + list, { method: "POST" }), {
+      ...bindings, RELAY_ALLOW_LEGACY_BOOTSTRAP: "false",
+    })).status).toBe(503);
+  });
+
+  it("avoids rewriting unchanged mailbox and sender rows across polls and restarts", async () => {
+    const owner = await generateOwner();
+    const path = `/v1/relay/mailboxes/${owner.mailboxId}`;
+    const sender = `${path}/senders/${await tokenHashHex(crypto.randomUUID())}`;
+    const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(owner.mailboxId));
+    await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec("CREATE TABLE writes (target TEXT NOT NULL)");
+      for (const table of ["meta", "senders"]) {
+        for (const operation of ["INSERT", "UPDATE"]) {
+          sql.exec(`CREATE TRIGGER count_${table}_${operation} AFTER ${operation} ON ${table}
+            BEGIN INSERT INTO writes VALUES ('${table}'); END`);
+        }
+      }
+    });
+    const register = async (limit: number) => {
+      const body = utf8Bytes(JSON.stringify({ max_bytes: limit }));
+      const headers = await signOwnerHeaders(owner, "PUT", sender, body);
+      const response = await worker.fetch(new Request(ORIGIN + sender, { method: "PUT", headers, body }), env);
+      expect(response.status).toBe(204);
+    };
+    for (let round = 0; round < 10; round++) {
+      const headers = await signOwnerHeaders(owner, "GET", `${path}/transfers`);
+      const response = await worker.fetch(new Request(`${ORIGIN}${path}/transfers`, { headers }), env);
+      expect(response.status).toBe(200);
+      await response.arrayBuffer();
+      await register(2048);
+      if (round === 0) await evictDurableObject(stub);
+    }
+    await register(1024);
+    await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+      expect(sql.exec("SELECT v = ? AS matches FROM meta WHERE k = 'mailbox_id'", owner.mailboxId).one().matches).toBe(1);
+      expect(sql.exec("SELECT max_bytes FROM senders").one().max_bytes).toBe(1024);
+      expect(sql.exec("SELECT COUNT(*) AS count FROM nonces").one().count).toBe(21);
+      expect(sql.exec("SELECT target, COUNT(*) AS count FROM writes GROUP BY target ORDER BY target").toArray())
+        .toEqual([{ target: "meta", count: 1 }, { target: "senders", count: 2 }]);
+    });
+  });
+
+  it("reuses the idle cleanup alarm across frequent polls and eviction", async () => {
+    const owner = await generateOwner();
+    const path = `/v1/relay/mailboxes/${owner.mailboxId}/transfers`;
+    const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(owner.mailboxId));
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    let writes = 0;
+    const countWrites = () => runInDurableObject(stub, (_instance, state) => {
+      const schedule = state.storage.setAlarm.bind(state.storage);
+      vi.spyOn(state.storage, "setAlarm").mockImplementation((deadline, options) => {
+        writes++;
+        return schedule(deadline, options);
+      });
+    });
+    const poll = async () => {
+      const headers = await signOwnerHeaders(owner, "GET", path);
+      const response = await worker.fetch(new Request(ORIGIN + path, { headers }), env);
+      expect(response.status).toBe(200);
+      await response.arrayBuffer();
+    };
+    const alarm = () => runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+    await countWrites();
+    for (let round = 0; round < 36; round++) {
+      if (round === 18) {
+        await evictDurableObject(stub);
+        await countWrites();
+      }
+      await poll();
+      const due = await alarm();
+      expect(due).toBeGreaterThanOrEqual(now + NONCE_REPLAY_WINDOW_MS);
+      expect(due).toBeLessThanOrEqual(now + NONCE_REPLAY_WINDOW_MS + 60_000);
+      now += 5000;
+    }
+    expect(writes).toBe(3);
+    const earlier = now + 30_000;
+    await runInDurableObject(stub, (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM nonces").one().count).toBe(24);
+      state.storage.sql.exec("INSERT INTO reserved_cancellations VALUES ('sender', 'transfer', ?)", earlier);
+    });
+    await poll();
+    await poll();
+    expect(await alarm()).toBe(earlier);
+    expect(writes).toBe(4);
+    now = earlier;
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    now = (await alarm())!;
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await alarm()).toBeNull();
+    await runInDurableObject(stub, (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM nonces").one().count).toBe(0);
+    });
+  });
+
+  it("batches nonce cleanup across polls without delaying other deadlines or accepting replays", async () => {
+    const owner = await generateOwner();
+    const path = `/v1/relay/mailboxes/${owner.mailboxId}/transfers`;
+    const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(owner.mailboxId));
+    const poll = async (headers: Record<string, string>) => {
+      const response = await worker.fetch(new Request(ORIGIN + path, { headers }), env);
+      await response.arrayBuffer();
+      return response.status;
+    };
+    const first = await signOwnerHeaders(owner, "GET", path);
+    expect(await poll(first)).toBe(200);
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec("UPDATE nonces SET expires_at_ms = ?", Date.now() + 60_000);
+    });
+    const second = await signOwnerHeaders(owner, "GET", path);
+    const before = Date.now();
+    expect(await poll(second)).toBe(200);
+    await evictDurableObject(stub);
+    const alarm = () => runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+    expect(await alarm()).toBeGreaterThanOrEqual(before + NONCE_REPLAY_WINDOW_MS);
+    expect(await poll(first)).toBe(401);
+    expect(await poll(second)).toBe(401);
+
+    const deadline = Date.now() + 30_000;
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec("INSERT INTO reserved_cancellations VALUES ('sender', 'transfer', ?)", deadline);
+      state.storage.sql.exec("UPDATE nonces SET expires_at_ms = 0 WHERE expires_at_ms < ?", before + NONCE_REPLAY_WINDOW_MS);
+    });
+    expect(await poll(await signOwnerHeaders(owner, "GET", path))).toBe(200);
+    expect(await alarm()).toBe(deadline);
+    await runInDurableObject(stub, (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM nonces").one().count).toBe(2);
+      state.storage.sql.exec("UPDATE reserved_cancellations SET expires_at_ms = 0");
+      state.storage.sql.exec("UPDATE nonces SET expires_at_ms = 0");
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await alarm()).toBeNull();
   });
 
   it("enforces X-Unic-Relay-Key and Owner Auth on WebSocket upgrade and returns 101 with inline headers", async () => {

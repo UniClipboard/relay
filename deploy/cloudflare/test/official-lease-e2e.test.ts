@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, expect, it, vi } from "vitest";
 import vector from "../../../vectors/hybrid-relay-v1.json";
 import {
@@ -23,6 +23,156 @@ const CHUNK = hexToBytes(vector.transfer.ciphertexts_hex[0]);
 const BYTES = CHUNK.byteLength;
 
 afterEach(() => vi.restoreAllMocks());
+
+it.each(["lease", "mailbox"])("batches %s receipt deadlines without deleting live rows", async (kind) => {
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const first = now + 120_000;
+  const account = kind === "lease";
+  const namespace = account ? env.LEASE_ACCOUNT_DO : env.MAILBOX_DO;
+  const stub: DurableObjectStub = namespace.get(namespace.idFromName("receipt-burst"));
+  const table = account ? "reservations" : "transfer_reservations";
+  const column = account ? "retain_until_ms" : "expires_at_ms";
+  await runInDurableObject(stub, async (_instance, state) => {
+    state.storage.sql.exec(`WITH RECURSIVE burst(num) AS (
+      VALUES(0) UNION ALL SELECT num + 1 FROM burst WHERE num < 179
+    ) ${account
+      ? `INSERT INTO reservations (reservation_id, bytes, releasable, retain_until_ms)
+         SELECT num, 1, 0, ? + num * 1000 FROM burst`
+      : `INSERT INTO transfer_reservations
+           (transfer_id, reservation_id, subject, month_start_ms, bytes, status, created_at_ms, expires_at_ms)
+         SELECT num, num, 'fixture', 0, 1, 'reserving', 0, ? + num * 1000 FROM burst`
+    }`, first);
+    await state.storage.setAlarm(first);
+  });
+  expect(await runDurableObjectAlarm(stub)).toBe(true);
+  let alarms = 0;
+  while (alarms <= 180) {
+    const next = await runInDurableObject(stub, async (_instance, state) => {
+      const row = state.storage.sql.exec<{ count: number; earliest: number | null }>(
+        `SELECT COUNT(*) AS count, MIN(${column}) AS earliest FROM ${table}`
+      ).one();
+      const expired = now < first ? 0 : 1 + Math.floor((now - first) / 1000);
+      expect(row.count).toBe(180 - expired);
+      const due = await state.storage.getAlarm();
+      if (row.earliest === null) expect(due).toBeNull();
+      else {
+        expect(due).toBeGreaterThanOrEqual(row.earliest);
+        expect(due).toBeLessThanOrEqual(row.earliest + 60_000);
+      }
+      return due;
+    });
+    if (next === null) break;
+    expect(next).toBeGreaterThan(now);
+    now = next;
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    alarms++;
+  }
+  expect(alarms).toBe(3);
+});
+
+it("keeps transfer expiry ahead of a mailbox receipt batch", async () => {
+  const mailbox = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName("transfer-deadline"));
+  const now = Date.now();
+  const expires = now + 90_000;
+  await runInDurableObject(mailbox, async (_instance, state) => {
+    state.storage.sql.exec(`INSERT INTO transfers_v2
+      (transfer_id, sender_hash, envelope_json, chunk_sizes_json, available_b64,
+       total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms)
+      VALUES ('active', 'fixture', '{}', '[1]', 'AA', 1, 1, 1, ?)`, expires);
+    state.storage.sql.exec(`INSERT INTO transfer_reservations
+      (transfer_id, reservation_id, subject, month_start_ms, bytes, status, created_at_ms, expires_at_ms)
+      VALUES ('early', 'early', 'fixture', 0, 1, 'reserving', 0, ?),
+             ('late', 'late', 'fixture', 0, 1, 'reserving', 0, ?)`, now + 60_000, now + 120_000);
+    await state.storage.setAlarm(expires);
+  });
+  expect(await runDurableObjectAlarm(mailbox)).toBe(true);
+  await runInDurableObject(mailbox, async (_instance, state) => {
+    expect(await state.storage.getAlarm()).toBe(expires);
+    expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM transfer_reservations").one().count).toBe(2);
+    await state.storage.deleteAlarm();
+  });
+});
+
+it("cleans up local receipts without consulting the registry and preserves the next deadline", async () => {
+  const account = env.LEASE_ACCOUNT_DO.get(env.LEASE_ACCOUNT_DO.idFromName("idle-receipts"));
+  const next = Date.now() + 120_000;
+  const registry = await runInDurableObject(account, (instance, state) => {
+    const bindings = (instance as unknown as { env: Env }).env;
+    const lookup = vi.spyOn(bindings.NODE_REGISTRATION_DO, "get");
+    state.storage.sql.exec("INSERT INTO activity VALUES (1, 'idle-receipts', 'hash', 0, NULL, 0)");
+    state.storage.sql.exec(`INSERT INTO reservations
+      (reservation_id, bytes, releasable, settled, retain_until_ms) VALUES
+      ('direct', 1, 0, 0, 0), ('final', 1, 1, 1, 0), ('held', 1, 1, 0, 0), ('later', 1, 0, 0, ?)`, next);
+    return lookup;
+  });
+  await runInDurableObject(account, (_instance, state) => state.storage.setAlarm(next));
+  expect(await runDurableObjectAlarm(account)).toBe(true);
+  expect(registry).not.toHaveBeenCalled();
+  await runInDurableObject(account, async (_instance, state) => {
+    expect(state.storage.sql.exec("SELECT reservation_id FROM reservations ORDER BY reservation_id").toArray())
+      .toEqual([{ reservation_id: "held" }, { reservation_id: "later" }]);
+    expect(await state.storage.getAlarm()).toBe(next);
+  });
+});
+
+it("rearms receipt cleanup even when cancellation happened before the first reservation", async () => {
+  const account = env.LEASE_ACCOUNT_DO.get(env.LEASE_ACCOUNT_DO.idFromName("late-reservations"));
+  const next = Date.now() + 120_000;
+  await runInDurableObject(account, async (_instance, state) => {
+    state.storage.sql.exec(`INSERT INTO reservations
+      (reservation_id, bytes, releasable, terminal_bytes, settled, retain_until_ms) VALUES
+      ('first', 1, 1, 0, 1, 0), ('later', 1, 1, 0, 1, ?)`, next);
+    await state.storage.setAlarm(next);
+  });
+  expect(await runDurableObjectAlarm(account)).toBe(true);
+  await runInDurableObject(account, async (_instance, state) => {
+    expect(await state.storage.getAlarm()).toBe(next);
+  });
+});
+
+it("keeps settlement ahead of a receipt batch and preserves unsettled holds", async () => {
+  const account = env.LEASE_ACCOUNT_DO.get(env.LEASE_ACCOUNT_DO.idFromName("quota-deadline"));
+  const now = Date.now();
+  const syncAt = now + 90_000;
+  await runInDurableObject(account, async (_instance, state) => {
+    state.storage.sql.exec(`INSERT INTO leases
+      (lease_id, month_start_ms, expires_at_ms, granted_bytes, closed, next_sync_ms)
+      VALUES ('closed', 0, 0, 1, 1, ?)`, syncAt);
+    state.storage.sql.exec(`INSERT INTO reservations
+      (reservation_id, bytes, releasable, settled, retain_until_ms) VALUES
+      ('early', 1, 0, 0, ?), ('late', 1, 1, 1, ?), ('held', 1, 1, 0, 0)`, now + 60_000, now + 120_000);
+    await state.storage.setAlarm(syncAt);
+  });
+  expect(await runDurableObjectAlarm(account)).toBe(true);
+  await runInDurableObject(account, async (_instance, state) => {
+    expect(await state.storage.getAlarm()).toBe(syncAt);
+    expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM reservations").one().count).toBe(3);
+    await state.storage.deleteAlarm();
+  });
+});
+
+it.each(["missing", "offline"])("backs off a due quota retry when the registry is %s", async (failure) => {
+  const account = env.LEASE_ACCOUNT_DO.get(env.LEASE_ACCOUNT_DO.idFromName(`node-${failure}`));
+  await runInDurableObject(account, async (instance, state) => {
+    const bindings = (instance as unknown as { env: Env }).env;
+    vi.spyOn(bindings.NODE_REGISTRATION_DO, "get").mockReturnValue({
+      getNode: async () => {
+        if (failure === "offline") throw new Error("registry unavailable");
+        return null;
+      },
+    } as unknown as ReturnType<Env["NODE_REGISTRATION_DO"]["get"]>);
+    state.storage.sql.exec("INSERT INTO activity VALUES (1, 'node-unavailable', 'hash', 0, 'pending', 0)");
+    await state.storage.setAlarm(Date.now() + 120_000);
+  });
+  const before = Date.now();
+  expect(await runDurableObjectAlarm(account)).toBe(true);
+  await runInDurableObject(account, async (_instance, state) => {
+    expect(await state.storage.getAlarm()).toBeGreaterThanOrEqual(before + 5000);
+    expect(state.storage.sql.exec("SELECT acquire_id FROM activity").one().acquire_id).toBe("pending");
+    await state.storage.deleteAlarm();
+  });
+});
 
 function envelope(bytes = BYTES) {
   const now = Date.now();
@@ -71,6 +221,7 @@ it("provisions a regional node, pins ambiguous quota paths, and drains an existi
     const request = input instanceof Request ? input : new Request(input, init);
     const url = new URL(request.url);
     expect(url.origin).toBe(CLOUD);
+    expect(request.headers.get("Host")).toBe(url.host);
     expect(request.redirect).toBe("manual");
     expect(request.headers.get("Authorization")).toBe(`Bearer ${CREDENTIAL}`);
     expect(request.headers.get("X-Relay-Node-Id")).toBe(NODE);
@@ -137,10 +288,14 @@ it("provisions a regional node, pins ambiguous quota paths, and drains an existi
   const publicBytes = new Uint8Array(await crypto.subtle.exportKey("raw", publicKey) as ArrayBuffer);
   const mailbox = await deriveMailboxId(ORIGIN, publicBytes);
   const path = `/v1/relay/mailboxes/${mailbox}`;
-  const call = (route: string, method: string, headers: Record<string, string>, body?: string | Uint8Array) =>
-    worker.fetch(new Request(`${ORIGIN}${path}${route}`, {
+  const call = async (route: string, method: string, headers: Record<string, string>, body?: string | Uint8Array) => {
+    const ctx = createExecutionContext();
+    const response = await worker.fetch(new Request(`${ORIGIN}${path}${route}`, {
       method, headers: { "X-Unic-Relay-Key": ACCESS, ...headers }, body,
-    }), workerEnv);
+    }), workerEnv, ctx);
+    await waitOnExecutionContext(ctx);
+    return response;
+  };
   const ownerCall = async (route: string, method: string) => {
     const time = String(Math.floor(Date.now() / 1000));
     const nonce = crypto.randomUUID();
@@ -164,6 +319,10 @@ it("provisions a regional node, pins ambiguous quota paths, and drains an existi
   const registeredSender = await ownerCall(senderRoute, "PUT");
   expect({ status: registeredSender.status, body: await registeredSender.text(), verifyCalls })
     .toEqual({ status: 204, body: "", verifyCalls: 1 });
+  await runInDurableObject(account, async (_instance, state) => {
+    expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM activity").one().count).toBe(0);
+    expect(await state.storage.getAlarm()).toBeNull();
+  });
   const first = envelope();
   const lost = await create(first);
   expect(lost.status).toBe(503);
@@ -235,6 +394,7 @@ it("keeps legacy admission during global registration and closes it after the fi
   const verify = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init);
     expect(request.url).toBe(`${CLOUD}/api/relay/v2/keys/verify`);
+    expect(request.headers.get("Host")).toBe(new URL(CLOUD).host);
     expect(await request.json()).toEqual({ key_hash: await tokenHashHex(ACCESS) });
     const nodeId = request.headers.get("X-Relay-Node-Id");
     expect(request.headers.get("Authorization")).toBe(`Bearer ${nodeId ? CREDENTIAL : legacySecret}`);
@@ -270,7 +430,8 @@ it("keeps legacy admission during global registration and closes it after the fi
     const auth = ownerAuthPayload(origin, "GET", path, time, nonce, await sha256(new Uint8Array()))!;
     const payload = concatBytes(utf8Bytes("unic/relay-auth/v1\0"), auth);
     const signature = new Uint8Array(await crypto.subtle.sign("Ed25519", privateKey, payload));
-    return worker.fetch(new Request(origin + path, {
+    const ctx = createExecutionContext();
+    const response = await worker.fetch(new Request(origin + path, {
       headers: {
         "X-Unic-Relay-Key": ACCESS,
         "X-Unic-PubKey": base64UrlEncode(publicBytes),
@@ -278,7 +439,9 @@ it("keeps legacy admission during global registration and closes it after the fi
         "X-Unic-Nonce": nonce,
         "X-Unic-Sig": base64UrlEncode(signature),
       },
-    }), bindings);
+    }), bindings, ctx);
+    await waitOnExecutionContext(ctx);
+    return response;
   };
 
   expect((await ownerList(ORIGIN, { ...workerEnv, RELAY_ALLOW_LEGACY_BOOTSTRAP: "false" })).status, "flag disabled").toBe(503);
@@ -287,7 +450,9 @@ it("keeps legacy admission during global registration and closes it after the fi
   expect(await (await manage("", registration)).json()).toEqual({ registered: true });
   expect((await ownerList()).status, "provisioned with no lifecycle revision").toBe(200);
   expect(await (await setState(1, true)).json()).toEqual({ updated: true });
+  const leases = vi.spyOn(env.LEASE_ACCOUNT_DO, "get");
   expect((await ownerList()).status, "enabled").toBe(200);
+  expect(leases).not.toHaveBeenCalled();
   const verifiedNodeIds = () => verify.mock.calls.map(([input, init]) =>
     new Request(input, init).headers.get("X-Relay-Node-Id"));
   expect(verifiedNodeIds()).toEqual([null, null, NODE]);
@@ -305,5 +470,11 @@ it("keeps legacy admission during global registration and closes it after the fi
   expect((await ownerList()).status, "credential restored").toBe(200);
   expect(await (await setState(2, false)).json()).toEqual({ updated: true });
   expect((await ownerList()).status, "node disabled").toBe(503);
+  const mailbox = await deriveMailboxId(ORIGIN, publicBytes);
+  const legacy = await worker.fetch(new Request(`${ORIGIN}/v1/relay/mailboxes/${mailbox}/events`, {
+    headers: { Accept: "text/event-stream" },
+  }), workerEnv);
+  expect(legacy.status, "SSE on a disabled node").toBe(426);
+  expect(legacy.headers.get("Upgrade")).toBe("websocket");
   expect(verifiedNodeIds()).toEqual([null, null, NODE, NODE]);
 });
