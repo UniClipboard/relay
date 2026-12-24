@@ -74,6 +74,7 @@ const MAX_INLINE_UPLOAD_URLS = 16;
 const OFFICIAL_RELAY_ORIGIN = "https://relay.uniclipboard.app";
 const FALLBACK_UPLOAD_BUDGET = 4 * (MAX_CHUNK_SIZE + GCM_TAG_SIZE);
 const FALLBACK_CLEANUP_RETRY_MS = 60_000;
+const MISSING_OBJECT_PROBE_MS = 15 * 60_000;
 const FALLBACK_CLEANUP_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const RESERVED_UPLOAD_CLEANUP_GRACE_MS = 60_000;
 const NOTIFICATION_RETRY_MS = 1_000;
@@ -720,11 +721,12 @@ export class MailboxDurableObject extends DurableObject<Env> {
       nowMs
     ).toArray();
     if (due.length === 0) return;
+    const retryAt = nowMs + FALLBACK_CLEANUP_RETRY_MS;
     this.ctx.storage.transactionSync(() => {
-      for (const { object_key } of due) {
+      for (const { object_key, deadline_ms } of due) {
         this.ctx.storage.sql.exec(
           "UPDATE fallback_cleanup SET next_attempt_ms = ? WHERE object_key = ?",
-          nowMs + FALLBACK_CLEANUP_RETRY_MS,
+          deadline_ms > nowMs ? Math.min(retryAt, deadline_ms) : retryAt,
           object_key
         );
       }
@@ -737,7 +739,19 @@ export class MailboxDurableObject extends DurableObject<Env> {
       if (!s3) return;
       try {
         // A missing object can still appear after the storage request timed out.
-        if (nowMs < deadline_ms && !await s3.headObject(key)) return;
+        if (nowMs < deadline_ms && !await s3.headObject(key)) {
+          if (deadline_ms > retryAt) {
+            const latest = nowMs + MISSING_OBJECT_PROBE_MS;
+            this.ctx.storage.sql.exec(
+              `UPDATE fallback_cleanup SET next_attempt_ms = MIN(deadline_ms, COALESCE((
+                 SELECT MAX(next_attempt_ms) FROM fallback_cleanup WHERE next_attempt_ms BETWEEN ? AND ?
+               ), ?))
+               WHERE object_key = ? AND storage_profile = ? AND deadline_ms = ? AND next_attempt_ms = ?`,
+              latest - FALLBACK_CLEANUP_RETRY_MS, latest, latest, key, storage_profile, deadline_ms, retryAt
+            );
+          }
+          return;
+        }
         await s3.deleteObject(key);
         this.clearFallbackCleanup(key);
       } catch {

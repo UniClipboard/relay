@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import vector from "../../../vectors/hybrid-relay-v1.json";
 import {
@@ -860,6 +860,95 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     expect((await upload(4)).status).toBe(204);
     expect((await fixture.relay(fixture.transfer, { method: "DELETE", headers: fixture.auth })).status).toBe(204);
     expect(mockGlobalObjects.size).toBe(0);
+  });
+
+  it("groups missing object probes across eviction without dropping late PUT guards", async () => {
+    const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName("missing-objects"));
+    const first = Date.now() + 60_000;
+    const end = first + 3_600_000;
+    let now = first;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const heads = vi.spyOn(S3Client.prototype, "headObject").mockResolvedValue(null);
+    const deletes = vi.spyOn(S3Client.prototype, "deleteObject").mockResolvedValue(undefined);
+    await runInDurableObject(stub, async (_instance, state) => {
+      for (let index = 0; index < 16; index++) {
+        state.storage.sql.exec("INSERT INTO fallback_cleanup VALUES (?, 'global', ?, ?)",
+          `missing-${index}`, first + index * 3750, end + 10_000);
+      }
+      await state.storage.setAlarm(first);
+    });
+    const alarm = () => runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+    let alarms = 0;
+    while (now < end && alarms < 1000) {
+      expect(await runDurableObjectAlarm(stub)).toBe(true);
+      if (++alarms === 16) await evictDurableObject(stub);
+      const next = await alarm();
+      expect(next).toBeGreaterThan(now);
+      now = next!;
+    }
+    expect({ alarms, probes: heads.mock.calls.length }).toEqual({ alarms: 19, probes: 64 });
+    expect(now).toBe(end);
+    expect(deletes).not.toHaveBeenCalled();
+    heads.mockResolvedValueOnce({ size: 1, etag: "late" });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(deletes).toHaveBeenCalledTimes(1);
+    expect(await alarm()).toBe(end + 10_000);
+    now = end + 10_000;
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(deletes).toHaveBeenCalledTimes(16);
+    expect(heads).toHaveBeenCalledTimes(80);
+    expect(await alarm()).toBeNull();
+  });
+
+  it("keeps failed cleanup on the short retry and deletes at the guard deadline", async () => {
+    const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName("storage-errors"));
+    let now = Date.now() + 60_000;
+    const deadline = now + 90_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const heads = vi.spyOn(S3Client.prototype, "headObject")
+      .mockRejectedValueOnce(new Error("unavailable")).mockResolvedValue(null);
+    const deletes = vi.spyOn(S3Client.prototype, "deleteObject")
+      .mockRejectedValueOnce(new Error("unavailable")).mockResolvedValue(undefined);
+    await runInDurableObject(stub, async (_instance, state) => {
+      state.storage.sql.exec("INSERT INTO fallback_cleanup VALUES ('retry', 'global', ?, ?)", now, deadline);
+      await state.storage.setAlarm(now);
+    });
+    const alarm = () => runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+    for (const expected of [now + 60_000, deadline, deadline + 60_000, null]) {
+      expect(await runDurableObjectAlarm(stub)).toBe(true);
+      expect(await alarm()).toBe(expected);
+      if (expected !== null) now = expected;
+    }
+    expect(heads).toHaveBeenCalledTimes(2);
+    expect(deletes).toHaveBeenCalledTimes(2);
+  });
+
+  it("drains missing object guards in bounded batches and preserves a replacement during HEAD", async () => {
+    const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName("batch-limit"));
+    const now = Date.now() + 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const heads = vi.spyOn(S3Client.prototype, "headObject").mockResolvedValue(null);
+    await runInDurableObject(stub, async (_instance, state) => {
+      for (let index = 0; index < 33; index++) {
+        state.storage.sql.exec("INSERT INTO fallback_cleanup VALUES (?, 'global', ?, ?)",
+          `missing-${index}`, now, now + 3_600_000);
+      }
+      await state.storage.setAlarm(now);
+    });
+    const alarm = () => runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(heads).toHaveBeenCalledTimes(32);
+    expect(await alarm()).toBe(now);
+    await runInDurableObject(stub, (_instance, state) => {
+      heads.mockImplementationOnce(async (key) => {
+        state.storage.sql.exec("UPDATE fallback_cleanup SET next_attempt_ms = ? WHERE object_key = ?",
+          now + 5_000, key);
+        return null;
+      });
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(heads).toHaveBeenCalledTimes(33);
+    expect(await alarm()).toBe(now + 5_000);
   });
 
   it("cleans a late storage PUT after cancellation and same-ID recreation", async () => {

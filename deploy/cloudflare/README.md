@@ -148,6 +148,17 @@ the scheduled alarm and reuse it when it falls within this window, even
 after eviction. Earlier transfer, notification and accounting deadlines
 still take precedence.
 
+Cleanup of uncertain uploads keeps the initial check and the final deletion
+deadline. After storage confirms that an object is absent, the mailbox groups
+the next check with an existing alarm for object cleanup 14 to 15 minutes
+away, or schedules it in 15 minutes. The guard deadline takes precedence.
+A late write can therefore remain for up to 15 minutes before the next
+scheduled check. The mailbox arms a one-minute recovery attempt before
+contacting storage and only extends it on a confirmed miss. Errors and
+in-flight writes keep the short retry. A miss costs an extra indexed update,
+but avoids repeated probes throughout the 24-hour guard window. Each pass
+still handles at most 32 keys.
+
 The registered Worker uses the node bearer and `X-Relay-Node-Id` when authenticating
 device credentials and manual keys against Cloud. Positive decisions expire
 within the configured cache TTL, five minutes, or the credential expiry,
