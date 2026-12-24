@@ -12,9 +12,14 @@ later. The Dockerfile pins the builder and runtime base images by digest. It
 installs esbuild `0.28.2` and Workerd `1.20261123.1` from the Worker npm lockfile.
 The standalone compatibility date matches the running China node. The build
 context allows the npm manifests, Worker source, and runtime configuration.
-The build copies the public CA bundle from the pinned Node runtime into the
-Workerd image. It needs no Cloudflare account, COS credentials, or local
-Workerd binary.
+The first layer above Debian contains Workerd and the public CA bundle from
+the pinned Node runtime. The last layer contains the Worker bundle, Workerd
+configuration and startup script. Each stage normalizes file and directory
+modification times before copying its output into the image. The commit label
+is image metadata. A Worker-only change can reuse the runtime layer even
+after a cold build. Upgrading the runtime or base image may require a full
+pull. The build needs no Cloudflare account, COS credentials, or local Workerd
+binary.
 
 Build from a clean checkout at the intended release commit:
 
@@ -160,11 +165,19 @@ to verify quota, fault handling and alerts separately.
 
 ## Enable GitHub Actions deployment to sha
 
+For pull requests that affect the image, `verify-cn-image.yml` builds twice
+without layer cache and changes the Worker source and revision between builds.
+It compares compressed OCI layer digests, requires only the final layer to
+change and checks that the changed layer stays under 1 MiB. It runs the Compose
+and SQLite smoke test against the original image without publishing either one.
+
 A push to `main` calls the China workflow after the existing Worker checks.
-The China workflow tests the standalone image and publishes the exact tested
-image to `ghcr.io/uniclipboard/relay-cn-workerd`. Publication and deployment
-have separate jobs and credentials. The global Cloudflare deployment and Go
-container publication have their own jobs.
+Buildx imports and exports intermediate stages in the `relay-cn-workerd-amd64`
+GitHub Actions cache. A cache miss triggers a normal build. The China workflow
+loads the standalone image into Docker, tests it and publishes that same image
+to `ghcr.io/uniclipboard/relay-cn-workerd`. Publication and deployment have
+separate jobs and credentials. The global Cloudflare deployment and Go container
+publication have their own jobs.
 
 1. Protect `main` from force pushes. Grant this repository Actions write
    access to the `relay-cn-workerd` GHCR package. The publish job uses its
