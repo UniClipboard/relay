@@ -175,6 +175,16 @@ earliest one sets the cleanup time. A single receipt keeps its own deadline.
 Transfer expiry, object deletion, notification retries and quota work retain
 their original schedules. Unsettled holds never enter the cleanup batch.
 
+For a rollback after receipt batching has run, keep the expiry check in
+`publishSharedReceipt` on every recipient mailbox. An expired direct
+reservation can remain until the next cleanup. Older code treats that row
+as a live conflict and permanently excludes the recipient from the batch.
+Restore the earlier scheduling code if necessary, while keeping the reader
+that blocks only reservations with a zero or future expiry. Before rollout,
+run `npm test -- test/api.test.ts -t 'shares one charged object'` with the
+current tests against the rollback build. The `reservation expiry` case
+must deliver to the expired reservation's recipient and reject the live one.
+
 Move a node to **Draining** in Cloud before retiring it. This stops new transfers
 and sender registrations. Existing upload, download, mailbox read, and receipt
 requests continue to use that origin. Disable the node after its transfers and
