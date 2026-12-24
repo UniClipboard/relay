@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+global:
+  evaluation_interval: 30s
+
+storage:
+  tsdb:
+    retention:
+      time: 7d
+
+rule_files:
+  - relay.rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["127.0.0.1:9093"]
+
+scrape_configs:
+  - job_name: relay-probe
+    scrape_interval: 5m
+    scrape_timeout: 90s
+    follow_redirects: false
+    static_configs:
+      - targets: ["127.0.0.1:9467"]
+        labels: { node: cn, __metrics_path__: /probe/cn }
+      - targets: ["127.0.0.1:9467"]
+        labels: { node: global, __metrics_path__: /probe/global }
+    relabel_configs:
+      - source_labels: [node]
+        target_label: instance

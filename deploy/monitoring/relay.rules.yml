@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+groups:
+  - name: relay-synthetic
+    rules:
+      # A sample represents one attempted stage in one transaction.
+      - record: relay_probe:http_502_ratio
+        expr: avg_over_time(relay_probe_http_502{job="relay-probe"}[30m])
+      - record: relay_probe:storage_error_ratio
+        expr: avg_over_time(relay_probe_storage_error{job="relay-probe"}[30m])
+      - alert: RelayProbeFailed
+        expr: |
+          (max_over_time(relay_probe_success{job="relay-probe"}[11m]) == 0)
+          and (count_over_time(relay_probe_success{job="relay-probe"}[11m]) >= 2)
+        labels: { severity: page }
+        annotations:
+          summary: 'Repeated failures on {{ $labels.node }} / {{ $labels.flow }} / {{ $labels.stage }}'
+      - alert: RelayProbeErrorRatio
+        expr: |
+          ((relay_probe:storage_error_ratio >= 0.20) or (relay_probe:http_502_ratio >= 0.20))
+          and (count_over_time(relay_probe_success{job="relay-probe"}[30m]) >= 3)
+        labels: { severity: page }
+        annotations:
+          summary: 'High 502 or storage_error rate on {{ $labels.node }} / {{ $labels.flow }} / {{ $labels.stage }}'
+      - alert: RelayProbeSlow
+        expr: |
+          (min_over_time(relay_probe_duration_seconds{job="relay-probe"}[11m]) > 4)
+          and (count_over_time(relay_probe_duration_seconds{job="relay-probe"}[11m]) >= 2)
+        labels: { severity: warning }
+        annotations:
+          summary: 'Slow Relay stage on {{ $labels.node }} / {{ $labels.flow }} / {{ $labels.stage }}'
+      # Enumerate the expected nodes so this still fires if a target disappears entirely.
+      - alert: RelayProbeMissing
+        expr: |
+          absent_over_time(relay_probe_completed{job="relay-probe",node="cn"}[6m])
+          or absent_over_time(relay_probe_completed{job="relay-probe",node="global"}[6m])
+        # Allow one full startup interval plus the 90-second scrape timeout.
+        for: 8m
+        labels: { severity: page, flow: node, stage: heartbeat }
+        annotations:
+          summary: 'No completed Relay probe on {{ $labels.node }}'

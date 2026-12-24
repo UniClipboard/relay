@@ -155,7 +155,7 @@ func LoadFromEnv(getenv func(string) string) (Authorizer, ConfigSummary, error) 
 
 	var verifySecret string
 	if secretFile := strings.TrimSpace(getenv("CLOUD_VERIFY_SECRET_FILE")); secretFile != "" {
-		b, err := readOwnerOnlySecretFile(secretFile)
+		b, err := ReadOwnerOnlySecretFile(secretFile)
 		if err != nil {
 			return nil, ConfigSummary{}, err
 		}
