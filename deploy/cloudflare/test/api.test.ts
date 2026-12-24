@@ -249,7 +249,7 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
   }
 
 
-  it.each(["all", "partial", "expiry", "notifications", "revoked anchor", "reservation expiry"])("shares one charged object across mailboxes (%s)", async (scenario) => {
+  it.each(["all", "partial", "expiry", "notifications", "revoked anchor", "reservation expiry", "all acknowledged"])("shares one charged object across mailboxes (%s)", async (scenario) => {
     const excludeTargets = scenario === "partial";
     const cloudEnv = { ...env, CLOUD_VERIFY_URL: MOCK_CLOUD_VERIFY_URL, CLOUD_VERIFY_SECRET: "test-cloud-secret" };
     const reservations: number[] = [];
@@ -435,9 +435,12 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     expect((await pending[0].ownerCall("POST", `${transferPath}/ack`)).status).toBe(204);
     expect((await pending[1].ownerCall("GET", `${transferPath}/chunks/0`)).status).toBe(200);
     expect(mockGlobalObjects.size).toBe(1);
-    const discard = scenario === "expiry" ? pending.slice(1, -1) : pending.slice(1);
-    for (const target of discard) {
-      expect((await target.ownerCall("DELETE", transferPath)).status).toBe(204);
+    const remaining = scenario === "expiry" ? pending.slice(1, -1) : pending.slice(1);
+    for (const target of remaining) {
+      const response = scenario === "all acknowledged"
+        ? await target.ownerCall("POST", `${transferPath}/ack`)
+        : await target.ownerCall("DELETE", transferPath);
+      expect(response.status).toBe(204);
     }
     if (scenario === "expiry") {
       const last = pending.at(-1)!;
@@ -462,6 +465,25 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     expect((await create()).status).toBe(200);
     expect(reservations).toEqual([ciphertext.length]);
     expect(await (await anchor.ownerCall("GET", "/transfers")).json()).toEqual({ transfers: [] });
+    if (scenario === "all acknowledged") {
+      const first = now + 120_000;
+      const deadline = first + 24 * 3_600_000;
+      const heads = vi.spyOn(S3Client.prototype, "headObject");
+      const deletes = vi.spyOn(S3Client.prototype, "deleteObject");
+      let tick = first;
+      vi.spyOn(Date, "now").mockImplementation(() => tick);
+      const alarm = () => runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+      while (tick < deadline) {
+        expect(await runDurableObjectAlarm(stub)).toBe(true);
+        tick += 15 * 60_000;
+        expect(await alarm()).toBe(tick);
+      }
+      expect(heads).toHaveBeenCalledTimes(96);
+      expect(deletes).not.toHaveBeenCalled();
+      expect(await runDurableObjectAlarm(stub)).toBe(true);
+      expect(deletes).toHaveBeenCalledTimes(1);
+      expect(await alarm()).toBeNull();
+    }
   });
 
   it("uses the target authority for bound Cloud requests and leaves public fetch unchanged", async () => {

@@ -192,7 +192,7 @@ reservation can remain until the next cleanup. Older code treats that row
 as a live conflict and permanently excludes the recipient from the batch.
 Restore the earlier scheduling code if necessary, while keeping the reader
 that blocks only reservations with a zero or future expiry. Before rollout,
-run `npm test -- test/api.test.ts -t 'shares one charged object'` with the
+run `npm test -- test/api.test.ts -t 'shares one charged object.*reservation expiry'` with the
 current tests against the rollback build. The `reservation expiry` case
 must deliver to the expired reservation's recipient and reject the live one.
 
@@ -298,6 +298,14 @@ entry. The shared payload is removed once all admitted
 entries have ended, or when it expires. Each download still transfers a
 separate copy over the network. Clients and Relays without the shared capability
 use the existing per-recipient protocol.
+
+Commit deletes the staging object after copying it to an immutable key.
+A sender can still hold a valid PUT grant for that staging key. Even after
+every recipient acknowledges the transfer, the mailbox checks the staging
+key one minute after transfer expiry and guards against late writes for
+another 24 hours. An isolated key that stays absent throughout this window
+requires 96 probes and one final deletion. The guard does not retain the
+committed payload.
 
 ### Production Secrets & Dry Run
 
