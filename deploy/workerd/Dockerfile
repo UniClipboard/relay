@@ -6,7 +6,7 @@ WORKDIR /src
 COPY cloudflare/package.json cloudflare/package-lock.json ./
 RUN npm ci --include=dev --no-audit --no-fund
 COPY cloudflare/src ./src
-RUN ./node_modules/.bin/esbuild src/index.ts --bundle --format=esm --platform=neutral \
+RUN ./node_modules/.bin/esbuild src/index.ts --bundle --format=esm --platform=neutral --main-fields=module,main \
       --external:cloudflare:workers --outfile=/out/worker.mjs \
     && node -p 'require("node:tls").rootCertificates.join("\n")' > /out/ca-certificates.crt \
     && case "$TARGETARCH" in \

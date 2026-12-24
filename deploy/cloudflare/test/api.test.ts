@@ -119,7 +119,7 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
           return new Response(null, { status: 412 });
         }
         store.set(url.pathname, source.slice());
-        return new Response("<CopyObjectResult></CopyObjectResult>");
+        return new Response(`<CopyObjectResult><ETag>${await objectETag(source)}</ETag></CopyObjectResult>`);
       }
       const obj = new Uint8Array(await req.arrayBuffer());
       if (!url.searchParams.get("X-Amz-Signature")) {

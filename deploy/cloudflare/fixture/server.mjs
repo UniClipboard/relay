@@ -101,7 +101,8 @@ function cloudFixture(secret) {
 const tls = makeTLS();
 const [{ text: script }] = (await build({
   entryPoints: [fileURLToPath(new URL("worker.mjs", import.meta.url))],
-  bundle: true, format: "esm", platform: "neutral", external: ["cloudflare:workers"], write: false,
+  bundle: true, format: "esm", platform: "neutral", mainFields: ["module", "main"],
+  external: ["cloudflare:workers"], write: false,
 })).outputFiles;
 
 let active;

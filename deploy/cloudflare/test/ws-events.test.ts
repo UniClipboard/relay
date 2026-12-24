@@ -83,7 +83,7 @@ describe("WebSocket Hibernation Events API", () => {
             const src = s3Objects.get(copySource);
             if (!src) return new Response(null, { status: 404 });
             s3Objects.set(url.pathname, src.slice());
-            return new Response("<CopyObjectResult></CopyObjectResult>");
+            return new Response(`<CopyObjectResult><ETag>${bytesToHex(await sha256(src))}</ETag></CopyObjectResult>`);
           }
           const obj = new Uint8Array(await req.arrayBuffer());
           s3Objects.set(url.pathname, obj);
