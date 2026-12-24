@@ -11,7 +11,11 @@ Prometheus schedules one GET every five minutes on each loopback path.
 `/probe/cn` checks `relay.unic.z2blog.com`. `/probe/global` checks
 `relay.uniclipboard.app`. Each node has its own ephemeral sender and receiver.
 Each round registers a fresh delivery grant, checks the two paths below and
-revokes the grant. A failed health check still runs the transfers.
+revokes the grant. If revocation fails, the process retains only the sender
+digest. The next round retries the idempotent DELETE before registering
+another sender. A failed retry stops that round after the health and
+identity checks. A restart discards the ephemeral mailbox identity and
+its pending digest. A failed health check still runs the transfers.
 
 1. Subscribe as the owner over WebSocket. Send 128 B of synthetic text.
    Require inline delivery and the original transfer ID.
@@ -151,8 +155,9 @@ after four hours and sends recovery notifications.
    `duration_ms`. Follow the [storage checks](../../docs/relay-34.md#storage-triage).
 4. For `receive`, `grant` or `get`, check grant availability and storage
    reads. For `integrity`, preserve the failure state without capturing
-   data. For `ack`, `cleanup`, `snapshot_cleanup`, `cancel` or `revoke`,
-   check delete permissions, expiry and lifecycle coverage.
+   data. For `ack`, `cleanup`, `snapshot_cleanup` or `cancel`, check delete
+   permissions, expiry and lifecycle coverage. For `revoke` or `revoke_retry`,
+   check owner authentication and connectivity before restarting the probe.
 5. Confirm fresh successful transfers on both nodes and the corresponding
    resolved notifications. Keep account identifiers, addresses, headers,
    object keys, signed URLs and plaintext out of tickets and logs.

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -51,6 +52,10 @@ type Target struct {
 	node, origin, storageSuffix, keyFile string
 	owner, sender                        identity
 	client                               *http.Client
+
+	// Keep at most one unresolved sender digest for this ephemeral mailbox.
+	runMu         sync.Mutex
+	pendingRevoke string
 }
 
 func New(node, origin, storageSuffix, keyFile string, transport http.RoundTripper) *Target {
@@ -82,6 +87,8 @@ func (r *trial) check(stage string, run func(*Check) bool) bool {
 }
 
 func (t *Target) Run(ctx context.Context, matrix bool) Report {
+	t.runMu.Lock()
+	defer t.runMu.Unlock()
 	r := &trial{Target: t, flow: "node", report: Report{Node: t.node}}
 	// Probe both transfer paths even if healthz fails or reports a wrong profile.
 	var health struct {
@@ -108,18 +115,31 @@ func (t *Target) Run(ctx context.Context, matrix bool) Report {
 		return r.report
 	}
 	defer clear(r.key)
-	sender := "/senders/" + relaycrypto.TokenHash(r.delivery)
-	if r.ownerRequest(ctx, "register", "PUT", sender, 204, nil) {
+	// DELETE is idempotent, including after a lost response. Do not consume
+	// another sender slot until the previous grant is confirmed absent.
+	if t.pendingRevoke != "" && !r.revoke(ctx, "revoke_retry") {
+		return r.report
+	}
+	t.pendingRevoke = relaycrypto.TokenHash(r.delivery)
+	if r.ownerRequest(ctx, "register", "PUT", "/senders/"+t.pendingRevoke, 204, nil) {
 		for _, s := range samples(matrix) {
 			r.flow = s.flow
 			r.transfer(ctx, s)
 		}
 	}
 	r.flow = "node"
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	r.ownerRequest(cleanup, "revoke", "DELETE", sender, 204, nil)
+	r.revoke(context.WithoutCancel(ctx), "revoke")
 	return r.report
+}
+
+func (r *trial) revoke(ctx context.Context, stage string) bool {
+	cleanup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if !r.ownerRequest(cleanup, stage, "DELETE", "/senders/"+r.pendingRevoke, 204, nil) {
+		return false
+	}
+	r.pendingRevoke = ""
+	return true
 }
 
 type grant struct {
