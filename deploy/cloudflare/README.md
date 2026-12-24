@@ -126,6 +126,20 @@ confirmed lifecycle update. This requires the existing Cloud verification
 URL and secret. Once a revision is recorded, the node follows its registered
 state across Worker restarts and credential decryption failures.
 
+The Worker rejects non-WebSocket `GET /events` requests with `426` before
+looking up node state. On the canonical global origin with legacy bootstrap
+configured, both admission paths require a relay key. A missing key on a
+mailbox listing or WebSocket upgrade therefore returns `401` before the
+lifecycle lookup, even if that node is disabled. Requests with a key still
+check the current node state. Anonymous self-hosted deployments are unaffected.
+
+Listings and subscriptions do not prefetch quota leases. A sender with no
+active grant can still reserve synchronously. Each verified owner request
+removes expired nonces before checking for reuse and stores the new nonce
+for the full 120-second window. The mailbox schedules idle cleanup at the
+last nonce expiry. Earlier transfer, notification and accounting deadlines
+still take precedence.
+
 The registered Worker uses the node bearer and `X-Relay-Node-Id` when authenticating
 device credentials and manual keys against Cloud. Positive decisions expire
 within the configured cache TTL, five minutes, or the credential expiry,

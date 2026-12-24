@@ -606,7 +606,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       }>(
         `SELECT
            (SELECT MIN(expires_at_ms) FROM transfers_v2) AS t,
-           (SELECT MIN(expires_at_ms) FROM nonces) AS n,
+           (SELECT MAX(expires_at_ms) FROM nonces) AS n,
            (SELECT MIN(next_attempt_ms) FROM fallback_cleanup) AS f,
            (SELECT MIN(expires_at_ms) FROM transfer_reservations WHERE expires_at_ms > 0) AS r,
            (SELECT MIN(CASE

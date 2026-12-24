@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import vector from "../../../vectors/hybrid-relay-v1.json";
 import {
@@ -11,6 +11,7 @@ import {
   encodeSingleFrame,
   type Envelope,
   hexToBytes,
+  NONCE_REPLAY_WINDOW_MS,
   ownerAuthPayload,
   sha256,
   tokenHashHex,
@@ -115,10 +116,11 @@ describe("WebSocket Hibernation Events API", () => {
     vi.restoreAllMocks();
   });
 
-  it("rejects non-WebSocket GET /events at Worker edge with 426 without returning 401 or waking Mailbox DO", async () => {
+  it("rejects non-WebSocket GET /events with 426 before any official node lookup", async () => {
     const owner = await generateOwner();
     const eventsPath = `/v1/relay/mailboxes/${owner.mailboxId}/events`;
-    const gatedEnv: Env = { ...env, RELAY_ACCESS_KEY: "secret-relay-key" };
+    const gatedEnv: Env = { ...env, RELAY_MANAGEMENT_KEY: "test-management-key-for-official-relay" };
+    const registry = vi.spyOn(gatedEnv.NODE_REGISTRATION_DO, "get");
     const getSpy = vi.spyOn(gatedEnv.MAILBOX_DO, "get");
 
     // 1. Plain SSE request without auth headers or relay key -> 426 (never 401) and zero DO calls.
@@ -134,13 +136,103 @@ describe("WebSocket Hibernation Events API", () => {
     const wrongUpgrade = await worker.fetch(
       new Request(`${ORIGIN}${eventsPath}?inline=1`, {
         method: "GET",
-        headers: { Upgrade: "h2c" },
+        headers: { Upgrade: "h2c", "X-Unic-Relay-Key": "test-relay-key" },
       }),
       gatedEnv
     );
     expect(wrongUpgrade.status).toBe(426);
     expect(wrongUpgrade.headers.get("Upgrade")).toBe("websocket");
     expect(getSpy).not.toHaveBeenCalled();
+    expect(registry).not.toHaveBeenCalled();
+  });
+
+  it("rejects keyless official mailbox reads before storage and accepts a corrected request immediately", async () => {
+    const origin = "https://relay.example";
+    const owner = await generateOwner(origin);
+    const path = `/v1/relay/mailboxes/${owner.mailboxId}`;
+    const verify = vi.fn(async () => Response.json({ allowed: true, subject: "test-account" }));
+    const bindings: Env = {
+      ...env,
+      RELAY_ORIGIN: origin,
+      RELAY_MANAGEMENT_KEY: "test-management-key-for-official-relay",
+      RELAY_ALLOW_LEGACY_BOOTSTRAP: "true",
+      CLOUD_VERIFY_URL: "https://cloud.example/verify",
+      CLOUD_VERIFY_SECRET: "test-secret",
+      CLOUD_VERIFY_SERVICE: { fetch: verify } as unknown as Fetcher,
+    };
+    const registry = vi.spyOn(env.NODE_REGISTRATION_DO, "get");
+    const authority = vi.spyOn(env.AUTHORITY_DO, "get");
+    const mailbox = vi.spyOn(env.MAILBOX_DO, "get");
+    const leases = vi.spyOn(env.LEASE_ACCOUNT_DO, "get");
+    const list = `${path}/transfers`;
+    const headers = await signOwnerHeaders(owner, "GET", list, undefined, undefined, origin);
+    const events = `${path}/events?inline=1`;
+    const upgrade = await signOwnerHeaders(owner, "GET", events, undefined, undefined, origin);
+    for (const request of [
+      new Request(origin + list, { headers }),
+      new Request(origin + events, { headers: { ...upgrade, Upgrade: "WebSocket" } }),
+    ]) {
+      const response = await worker.fetch(request, bindings);
+      expect(response.status).toBe(401);
+      expect(await response.json()).toEqual({ error: "unauthorized" });
+    }
+    expect(registry).not.toHaveBeenCalled();
+    expect(authority).not.toHaveBeenCalled();
+    expect(mailbox).not.toHaveBeenCalled();
+    expect(leases).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
+
+    const corrected = await worker.fetch(new Request(origin + list, {
+      headers: { ...headers, "X-Unic-Relay-Key": "test-corrected-key" },
+    }), bindings);
+    expect(corrected.status).toBe(200);
+    expect(registry).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(mailbox).toHaveBeenCalledTimes(1);
+    expect((await worker.fetch(new Request(`https://other.example${list}`), bindings)).status).toBe(503);
+    expect((await worker.fetch(new Request(origin + list), { ...bindings, CLOUD_VERIFY_SECRET: "" })).status).toBe(503);
+    expect((await worker.fetch(new Request(origin + list, { method: "POST" }), {
+      ...bindings, RELAY_ALLOW_LEGACY_BOOTSTRAP: "false",
+    })).status).toBe(503);
+  });
+
+  it("batches nonce cleanup across polls without delaying other deadlines or accepting replays", async () => {
+    const owner = await generateOwner();
+    const path = `/v1/relay/mailboxes/${owner.mailboxId}/transfers`;
+    const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(owner.mailboxId));
+    const poll = async (headers: Record<string, string>) => {
+      const response = await worker.fetch(new Request(ORIGIN + path, { headers }), env);
+      await response.arrayBuffer();
+      return response.status;
+    };
+    const first = await signOwnerHeaders(owner, "GET", path);
+    expect(await poll(first)).toBe(200);
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec("UPDATE nonces SET expires_at_ms = ?", Date.now() + 60_000);
+    });
+    const second = await signOwnerHeaders(owner, "GET", path);
+    const before = Date.now();
+    expect(await poll(second)).toBe(200);
+    await evictDurableObject(stub);
+    const alarm = () => runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+    expect(await alarm()).toBeGreaterThanOrEqual(before + NONCE_REPLAY_WINDOW_MS);
+    expect(await poll(first)).toBe(401);
+    expect(await poll(second)).toBe(401);
+
+    const deadline = Date.now() + 30_000;
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec("INSERT INTO reserved_cancellations VALUES ('sender', 'transfer', ?)", deadline);
+      state.storage.sql.exec("UPDATE nonces SET expires_at_ms = 0 WHERE expires_at_ms < ?", before + NONCE_REPLAY_WINDOW_MS);
+    });
+    expect(await poll(await signOwnerHeaders(owner, "GET", path))).toBe(200);
+    expect(await alarm()).toBe(deadline);
+    await runInDurableObject(stub, (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT COUNT(*) AS count FROM nonces").one().count).toBe(2);
+      state.storage.sql.exec("UPDATE reserved_cancellations SET expires_at_ms = 0");
+      state.storage.sql.exec("UPDATE nonces SET expires_at_ms = 0");
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await alarm()).toBeNull();
   });
 
   it("enforces X-Unic-Relay-Key and Owner Auth on WebSocket upgrade and returns 101 with inline headers", async () => {

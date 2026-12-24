@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, expect, it, vi } from "vitest";
 import vector from "../../../vectors/hybrid-relay-v1.json";
 import {
@@ -270,7 +270,8 @@ it("keeps legacy admission during global registration and closes it after the fi
     const auth = ownerAuthPayload(origin, "GET", path, time, nonce, await sha256(new Uint8Array()))!;
     const payload = concatBytes(utf8Bytes("unic/relay-auth/v1\0"), auth);
     const signature = new Uint8Array(await crypto.subtle.sign("Ed25519", privateKey, payload));
-    return worker.fetch(new Request(origin + path, {
+    const ctx = createExecutionContext();
+    const response = await worker.fetch(new Request(origin + path, {
       headers: {
         "X-Unic-Relay-Key": ACCESS,
         "X-Unic-PubKey": base64UrlEncode(publicBytes),
@@ -278,7 +279,9 @@ it("keeps legacy admission during global registration and closes it after the fi
         "X-Unic-Nonce": nonce,
         "X-Unic-Sig": base64UrlEncode(signature),
       },
-    }), bindings);
+    }), bindings, ctx);
+    await waitOnExecutionContext(ctx);
+    return response;
   };
 
   expect((await ownerList(ORIGIN, { ...workerEnv, RELAY_ALLOW_LEGACY_BOOTSTRAP: "false" })).status, "flag disabled").toBe(503);
@@ -287,7 +290,9 @@ it("keeps legacy admission during global registration and closes it after the fi
   expect(await (await manage("", registration)).json()).toEqual({ registered: true });
   expect((await ownerList()).status, "provisioned with no lifecycle revision").toBe(200);
   expect(await (await setState(1, true)).json()).toEqual({ updated: true });
+  const leases = vi.spyOn(env.LEASE_ACCOUNT_DO, "get");
   expect((await ownerList()).status, "enabled").toBe(200);
+  expect(leases).not.toHaveBeenCalled();
   const verifiedNodeIds = () => verify.mock.calls.map(([input, init]) =>
     new Request(input, init).headers.get("X-Relay-Node-Id"));
   expect(verifiedNodeIds()).toEqual([null, null, NODE]);
