@@ -11,10 +11,14 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { convertV4MiniflareOptions, Log, LogLevel, Miniflare } from "miniflare";
-import { storageBucket, storageFixture, storageOrigin, storageRegion } from "./storage.mjs";
+import { convertV4MiniflareOptions, coupleWebSocket, Log, LogLevel, Miniflare } from "miniflare";
+import { WebSocketServer } from "ws";
+import { storageBucket, storageFixture, storageOrigin, storageRegion, china } from "./storage.mjs";
 
-const relayOrigin = "https://relay.uniclipboard.app";
+const relayOrigin = china ? "https://relay.unic.z2blog.com" : "https://relay.uniclipboard.app";
+const cnConfig = china ? Object.fromEntries(readFileSync(new URL("../../workerd/relay.env.example", import.meta.url), "utf8")
+  .split(/\r?\n/).filter((line) => /^S3_CN_(ENDPOINT|PUBLIC_ENDPOINT|REGION|FORCE_PATH_STYLE)=/.test(line))
+  .map((line) => line.split("="))) : {};
 const cloudOrigin = "https://relay-cloud.test";
 const loopback = "127.0.0.1";
 const maxQuota = 1024 * 1024 * 1024;
@@ -28,8 +32,8 @@ const monthStart = () => {
 const reply = (status, error) => Response.json({ error }, { status });
 
 const directoryArg = process.argv[2];
-if (!directoryArg || process.argv.length !== 3) {
-  console.error("Usage: node fixture/server.mjs PRIVATE_EMPTY_DIRECTORY");
+if (!directoryArg || process.argv.length !== (china ? 4 : 3)) {
+  console.error("Usage: node fixture/server.mjs PRIVATE_EMPTY_DIRECTORY [--cn]");
   process.exit(2);
 }
 process.umask(0o077);
@@ -50,10 +54,10 @@ function makeTLS() {
   const names = [relayOrigin, storageOrigin].map((origin) => `DNS:${new URL(origin).hostname}`).join(",");
   openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-sha256", "-subj",
     "/CN=Local Relay Fixture CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext",
-    "keyUsage=critical,keyCertSign,cRLSign", "-keyout", "ca.key", "-out", "ca.pem");
+    "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash", "-keyout", "ca.key", "-out", "ca.pem");
   openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Local Relay Fixture",
     "-keyout", "leaf.key", "-out", "leaf.csr");
-  writeFileSync(join(tlsDir, "leaf.ext"), `subjectAltName=${names}\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n`);
+  writeFileSync(join(tlsDir, "leaf.ext"), `subjectAltName=${names}\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid:always\n`);
   openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
     "-days", "2", "-sha256", "-extfile", "leaf.ext", "-out", "leaf.pem");
   const tls = { key: readFileSync(join(tlsDir, "leaf.key")), cert: readFileSync(join(tlsDir, "leaf.pem")) };
@@ -119,7 +123,7 @@ async function makeTrial(quotaBytes) {
   const accountKey = `uc_fixture_${token()}`;
   const mf = new Miniflare(convertV4MiniflareOptions({
     host: loopback, port: 0, modules: true, script, cf: false,
-    compatibilityDate: "2026-11-26", compatibilityFlags: ["nodejs_compat"],
+    compatibilityDate: china ? "2026-11-23" : "2026-11-26", compatibilityFlags: ["nodejs_compat"],
     log: new Log(LogLevel.NONE), logRequests: false, telemetry: { enabled: false },
     durableObjects: Object.fromEntries([
       ["ACCOUNT_DO", "AccountDurableObject"], ["AUTHORITY_DO", "QuotaAuthorityDurableObject"],
@@ -128,11 +132,19 @@ async function makeTrial(quotaBytes) {
     bindings: {
       RELAY_ORIGIN: relayOrigin, CLOUD_VERIFY_URL: `${cloudOrigin}/api/relay/v2/keys/verify`,
       CLOUD_VERIFY_SECRET: cloudSecret, CLOUD_PROJECTION_SECRET: projectionSecret, QUOTA_SETTLE_DELAY_MS: "50",
-      S3_ENDPOINT: storageOrigin, S3_REGION: storageRegion, S3_BUCKET: storageBucket,
-      S3_ACCESS_KEY_ID: access, S3_SECRET_ACCESS_KEY: secret, S3_FORCE_PATH_STYLE: "true", S3_PRESIGN_TTL_SEC: "300",
+      ...(china ? {
+        ...cnConfig, S3_CN_BUCKET: storageBucket, S3_CN_ACCESS_KEY_ID: access, S3_CN_SECRET_ACCESS_KEY: secret,
+      } : {
+        S3_ENDPOINT: storageOrigin, S3_REGION: storageRegion, S3_BUCKET: storageBucket,
+        S3_ACCESS_KEY_ID: access, S3_SECRET_ACCESS_KEY: secret, S3_FORCE_PATH_STYLE: "true", S3_PRESIGN_TTL_SEC: "300",
+      }),
     },
-    serviceBindings: { CLOUD_VERIFY_SERVICE: (request) => cloud.request(request) },
-    outboundService: (request) => storage.workerRequest(request),
+    serviceBindings: {
+      CLOUD_VERIFY_SERVICE: (request) => cloud.request(request),
+      ...(china && { S3_CN_SERVICE: (request) => storage.workerRequest(request) }),
+    },
+    // Only the dedicated service can reach the regional bucket on the China node.
+    outboundService: (request) => china ? reply(403, "private_destination") : storage.workerRequest(request),
   }));
   try {
     const month = monthStart();
@@ -211,6 +223,9 @@ async function control(req) {
   if (req.method === "POST" && req.url === "/put/release") {
     return trial.storage.release() ? Response.json({ released: true }) : reply(409, "no_blocked_put");
   }
+  if (req.method === "POST" && req.url.startsWith("/fault/")) {
+    return trial.storage.fault(req.url.slice(7)) ? Response.json({ changed: true }) : reply(400, "invalid_fault");
+  }
   return reply(404, "not_found");
 }
 
@@ -265,6 +280,20 @@ function bridge(handler) {
 
 const unix = httpServer(bridge(control));
 const https = httpsServer(tls, bridge(publicRequest));
+const sockets = new WebSocketServer({ noServer: true });
+https.on("upgrade", async (req, socket, head) => {
+  try {
+    if (!active || resetting || req.headers.host !== new URL(relayOrigin).host ||
+        !/^\/v1\/relay\/mailboxes\/[a-z2-7]{32}\/events(\?|$)/.test(req.url)) return socket.destroy();
+    const response = await active.mf.dispatchFetch(relayOrigin + req.url, { headers: req.headers });
+    if (response.status !== 101 || !response.webSocket) return socket.destroy();
+    sockets.handleUpgrade(req, socket, head, (ws) => {
+      coupleWebSocket(ws, response.webSocket).catch(() => ws.terminate());
+    });
+  } catch {
+    socket.destroy();
+  }
+});
 unix.listen(socket);
 https.listen(0, loopback);
 await Promise.all([once(unix, "listening"), once(https, "listening")]);
@@ -276,6 +305,7 @@ renameSync(readyFile + ".tmp", readyFile);
 console.log("Relay HTTP fixture ready.");
 
 async function stop() {
+  for (const ws of sockets.clients) ws.terminate();
   active?.storage.release(false);
   unix.close();
   unix.closeAllConnections();

@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdh"
@@ -21,8 +20,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/uniclipboard/relay/internal/relaycrypto"
 )
 
@@ -45,6 +46,10 @@ type state struct {
 	Objects    struct {
 		Total int `json:"total"`
 	} `json:"objects"`
+	Requests struct {
+		BackendPut int `json:"backend_put"`
+		ClientPut  int `json:"client_put"`
+	} `json:"requests"`
 	Put struct {
 		Waiting   bool `json:"waiting"`
 		Started   int  `json:"started"`
@@ -103,8 +108,12 @@ func openFixture(path string) fixture {
 	var cfg ready
 	body, err := os.ReadFile(path)
 	assert(err == nil && json.Unmarshal(body, &cfg) == nil, "read readiness file")
-	assert(cfg.RelayOrigin == "https://relay.uniclipboard.app" &&
-		cfg.StorageOrigin == "https://relay-storage.test", "validate fixture origins")
+	global := cfg.RelayOrigin == "https://relay.uniclipboard.app" && cfg.StorageOrigin == "https://relay-storage.test"
+	china := cfg.RelayOrigin == "https://relay.unic.z2blog.com" &&
+		cfg.StorageOrigin == "https://fixture-chunks-1250000000.cos.accelerate.myqcloud.com"
+	assert(global || china, "validate fixture origins")
+	relayAddr := strings.TrimPrefix(cfg.RelayOrigin, "https://") + ":443"
+	storageAddr := strings.TrimPrefix(cfg.StorageOrigin, "https://") + ":443"
 	host, _, err := net.SplitHostPort(cfg.TLSAddress)
 	assert(err == nil && host == "127.0.0.1", "validate loopback address")
 	pem, err := os.ReadFile(cfg.CAFile)
@@ -117,7 +126,7 @@ func openFixture(path string) fixture {
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				if addr != "relay.uniclipboard.app:443" && addr != "relay-storage.test:443" {
+				if addr != relayAddr && addr != storageAddr {
 					return nil, errors.New("outside fixture host allowlist")
 				}
 				return dialer.DialContext(ctx, network, cfg.TLSAddress)
@@ -269,27 +278,34 @@ func (f *fixture) wait(category string, timeout time.Duration, predicate func(st
 	return state{}
 }
 
+func (f *fixture) subscribe() *websocket.Conn {
+	req := f.ownerRequest("GET", f.path+"/events", f.config.RelayOrigin)
+	conn, _, err := websocket.Dial(req.Context(), req.URL.String(), &websocket.DialOptions{
+		HTTPClient: f.public, HTTPHeader: req.Header,
+	})
+	assert(err == nil, "open Owner Auth WebSocket")
+	return conn
+}
+
 func (f *fixture) run(verifyLate bool) map[string]any {
 	const dataBytes = 35
 	evidence := map[string]any{"worker_bundle_sha256": f.config.WorkerBundle}
 	generation := f.reset()
 	f.register()
 
-	stream := send(f.public, f.ownerRequest("GET", f.path+"/events", f.config.RelayOrigin), 200, "open Owner Auth SSE")
-	scan := bufio.NewScanner(stream.Body)
-	assert(scan.Scan() && scan.Text() == ": connected", "receive live SSE handshake")
+	stream := f.subscribe()
 	path, body, ciphertext := f.payload(15 * time.Second)
 	assert(len(ciphertext) == dataBytes, "fixture ciphertext size")
 	grant := f.create(body)
-	found := false
-	for scan.Scan() {
-		if scan.Text() == "event: transfer_announced" {
-			found = true
-			break
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, data, err := stream.Read(ctx)
+	cancel()
+	var message struct {
+		Event string `json:"event"`
 	}
-	assert(found, "receive transfer announcement over live TLS stream")
-	_ = stream.Body.Close()
+	assert(err == nil && json.Unmarshal(data, &message) == nil && message.Event == "transfer_announced",
+		"receive transfer announcement over live WebSocket")
+	_ = stream.CloseNow()
 
 	closeResponse(f.controlRequest("POST", "/put/arm", nil))
 	uploaded := make(chan int, 1)
@@ -326,6 +342,12 @@ func (f *fixture) run(verifyLate bool) map[string]any {
 	grant = f.create(body)
 	closeResponse(send(f.public, request("PUT", grant, ciphertext[:len(ciphertext)-1]), 403, "reject wrong signed Content-Length"))
 	closeResponse(send(f.public, request("PUT", grant, ciphertext), 200, "signed direct PUT"))
+	closeResponse(f.controlRequest("POST", "/fault/no-size", nil))
+	closeResponse(send(f.public, f.senderRequest("POST", path+"/chunks/0/commit", nil), 502, "reject missing metadata"))
+	evidence["retryable_metadata_failure"] = f.wait("retain the staged object for retry", 2*time.Second, func(s state) bool {
+		return s.Held == dataBytes && s.Used == 0 && s.Objects.Total == 1 && s.Cloud.SettledCount == 0
+	})
+	closeResponse(f.controlRequest("POST", "/fault/none", nil))
 	closeResponse(send(f.public, f.senderRequest("POST", path+"/chunks/0/commit", nil), 204, "commit ciphertext"))
 	download := decode[struct {
 		URL string `json:"url"`
@@ -352,9 +374,7 @@ func (f *fixture) run(verifyLate bool) map[string]any {
 		evidence["late_put_cleaned"] = f.lateCleanup()
 	}
 
-	stream = send(f.public, f.ownerRequest("GET", f.path+"/events", f.config.RelayOrigin), 200, "open stream before reset")
-	scan = bufio.NewScanner(stream.Body)
-	assert(scan.Scan() && scan.Text() == ": connected", "receive live SSE before reset")
+	stream = f.subscribe()
 	_, body, ciphertext = f.payload(15 * time.Second)
 	grant = f.create(body)
 	closeResponse(f.controlRequest("POST", "/put/arm", nil))
@@ -370,7 +390,7 @@ func (f *fixture) run(verifyLate bool) map[string]any {
 	f.wait("previous trial's blocked PUT", 4*time.Second, func(s state) bool { return s.Put.Waiting })
 	previousKey := f.key
 	assert(f.reset() == generation+1, "advance fixture generation")
-	_ = stream.Body.Close()
+	_ = stream.CloseNow()
 	assert(<-uploaded == 503, "discard the previous trial's blocked PUT")
 	req := f.ownerRequest("GET", f.path+"/transfers", f.config.RelayOrigin)
 	req.Header.Set("X-Unic-Relay-Key", previousKey)
@@ -378,6 +398,23 @@ func (f *fixture) run(verifyLate bool) map[string]any {
 	evidence["reset"] = f.wait("reset isolated storage and ledger", 2*time.Second, func(s state) bool {
 		return s.Available == dataBytes*2 && s.Used == 0 && s.Held == 0 &&
 			s.Objects.Total == 0 && s.Put.Started == 0 && s.Cloud.SettledCount == 0
+	})
+	f.register()
+	path, body, ciphertext = f.payload(15 * time.Second)
+	var envelope relaycrypto.Envelope
+	assert(json.Unmarshal(body, &envelope) == nil, "read direct envelope")
+	frame, err := relaycrypto.EncodeSingleFrame(envelope, ciphertext)
+	assert(err == nil, "encode direct upload")
+	direct := f.senderRequest("POST", "/transfers", frame)
+	direct.Header.Set("Content-Type", "application/vnd.unic.relay-direct-v1")
+	created := decode[struct {
+		Mode string `json:"upload_mode"`
+	}](send(f.public, direct, 200, "upload through the Worker"))
+	assert(created.Mode == "direct", "avoid presigned downgrade")
+	closeResponse(send(f.public, f.ownerRequest("POST", f.path+path+"/ack", f.config.RelayOrigin), 204, "ack direct upload"))
+	evidence["server_upload"] = f.wait("server PUT and cleanup", 5*time.Second, func(s state) bool {
+		return s.Requests.BackendPut == 1 && s.Requests.ClientPut == 0 && s.Objects.Total == 0 &&
+			s.Held == 0 && s.Used == dataBytes && s.Cloud.SettledCount == 1 && s.Cloud.SettledBytes == dataBytes
 	})
 	return evidence
 }
