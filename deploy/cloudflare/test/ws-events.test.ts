@@ -142,6 +142,15 @@ describe("WebSocket Hibernation Events API", () => {
     );
     expect(wrongUpgrade.status).toBe(426);
     expect(wrongUpgrade.headers.get("Upgrade")).toBe("websocket");
+    const selfHosted = await worker.fetch(new Request(ORIGIN + eventsPath), {
+      ...env, RELAY_ACCESS_KEY: "test-relay-key",
+    });
+    expect(selfHosted.status).toBe(426);
+    const alternate = await worker.fetch(new Request("https://other.example" + eventsPath), {
+      ...gatedEnv, RELAY_ORIGIN: ORIGIN, RELAY_ALLOW_LEGACY_BOOTSTRAP: "true",
+      CLOUD_VERIFY_URL: "https://cloud.example/verify", CLOUD_VERIFY_SECRET: "test-secret",
+    });
+    expect(alternate.status).toBe(426);
     expect(getSpy).not.toHaveBeenCalled();
     expect(registry).not.toHaveBeenCalled();
   });

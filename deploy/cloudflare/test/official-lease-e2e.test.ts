@@ -470,5 +470,11 @@ it("keeps legacy admission during global registration and closes it after the fi
   expect((await ownerList()).status, "credential restored").toBe(200);
   expect(await (await setState(2, false)).json()).toEqual({ updated: true });
   expect((await ownerList()).status, "node disabled").toBe(503);
+  const mailbox = await deriveMailboxId(ORIGIN, publicBytes);
+  const legacy = await worker.fetch(new Request(`${ORIGIN}/v1/relay/mailboxes/${mailbox}/events`, {
+    headers: { Accept: "text/event-stream" },
+  }), workerEnv);
+  expect(legacy.status, "SSE on a disabled node").toBe(426);
+  expect(legacy.headers.get("Upgrade")).toBe("websocket");
   expect(verifiedNodeIds()).toEqual([null, null, NODE, NODE]);
 });
