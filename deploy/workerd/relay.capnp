@@ -6,6 +6,8 @@ const config :Workerd.Config = (
   sockets = [(name = "http", address = "*:8080", http = (forwardedProtoHeader = "X-Forwarded-Proto"), service = "relay")],
   services = [
     (name = "internet", network = (allow = ["public"], tlsOptions = (trustBrowserCas = true))),
+    # The entrypoint supplies the single Shanghai bucket address at startup.
+    (name = "cos", external = (https = (tlsOptions = (trustBrowserCas = true)))),
     (name = "relay-state", disk = (path = "/var/lib/unic-relay", writable = true)),
     (name = "relay", worker = (
       modules = [(name = "worker.mjs", esModule = embed "worker.mjs")],
@@ -25,6 +27,7 @@ const config :Workerd.Config = (
         (name = "RELAY_MANAGEMENT_KEY", fromEnvironment = "RELAY_MANAGEMENT_KEY"),
         (name = "RELAY_ACCESS_KEY", fromEnvironment = "RELAY_ACCESS_KEY"),
         (name = "S3_CN_ENDPOINT", fromEnvironment = "S3_CN_ENDPOINT"),
+        (name = "S3_CN_SERVICE", service = "cos"),
         (name = "S3_CN_PUBLIC_ENDPOINT", fromEnvironment = "S3_CN_PUBLIC_ENDPOINT"),
         (name = "S3_CN_REGION", fromEnvironment = "S3_CN_REGION"),
         (name = "S3_CN_BUCKET", fromEnvironment = "S3_CN_BUCKET"),

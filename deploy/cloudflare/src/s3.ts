@@ -18,6 +18,7 @@ export type StorageProfile = "global" | "cn";
 
 export interface S3Config {
   endpoint: string;
+  service?: Fetcher;
   publicEndpoint?: string;
   region: string;
   bucket: string;
@@ -79,6 +80,7 @@ function loadExactS3ProfileConfig(env: Env, profile: StorageProfile): S3Config |
 
   return {
     endpoint,
+    service: isCn ? env.S3_CN_SERVICE : undefined,
     publicEndpoint,
     region,
     bucket,
@@ -389,13 +391,16 @@ export class S3Client {
     const sig = bytesToHex(await hmacSha256(keyBytes, utf8Bytes(stringToSign)));
     const authHeader = `AWS4-HMAC-SHA256 Credential=${this.cfg.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${sig}`;
 
-    return fetch(`${scheme}://${host}${canonicalUri}`, {
+    const url = `${scheme}://${host}${canonicalUri}`;
+    const init: RequestInit = {
       method,
       headers: { ...headers, Authorization: authHeader },
       body,
       redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
-    });
+    };
+    // Only signed backend operations use the standalone node's fixed COS service.
+    return this.cfg.service ? this.cfg.service.fetch(url, init) : fetch(url, init);
   }
 
   private objectAddress(ep: URL, key: string): { scheme: string; host: string; canonicalUri: string } {

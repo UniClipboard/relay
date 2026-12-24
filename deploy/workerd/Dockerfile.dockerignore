@@ -6,3 +6,4 @@
 !cloudflare/src/*.ts
 !workerd/
 !workerd/relay.capnp
+!workerd/start.sh
