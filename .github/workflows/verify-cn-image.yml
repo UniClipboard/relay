@@ -1,0 +1,56 @@
+name: Verify China Relay image
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/deploy-cn.yml
+      - .github/workflows/verify-cn-image.yml
+      - deploy/workerd/**
+      - deploy/cloudflare/package*.json
+      - deploy/cloudflare/src/**
+
+permissions:
+  contents: read
+
+jobs:
+  layers:
+    name: Check Workerd layer reuse and Compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - name: Compare cold builds across a Worker edit
+        shell: bash
+        run: |
+          changed="$RUNNER_TEMP/changed"
+          mkdir "$changed"
+          git archive HEAD:deploy cloudflare/src cloudflare/package.json cloudflare/package-lock.json workerd |
+            tar -x -C "$changed"
+          printf '\nexport const layerProbe = true;\n' >> "$changed/cloudflare/src/index.ts"
+
+          build_manifest() {
+            local context=$1 output=$2 revision=$3
+            shift 3
+            docker buildx build --platform linux/amd64 --no-cache --provenance=false \
+              -f "$context/workerd/Dockerfile" --build-arg SOURCE_REVISION="$revision" \
+              --output "type=oci,dest=$output.tar" "$@" "$context"
+            local digest
+            digest=$(tar -xOf "$output.tar" index.json | jq -er '.manifests | select(length == 1) | .[0].digest')
+            tar -xOf "$output.tar" "blobs/sha256/${digest#sha256:}" |
+              jq -e '[.layers[] | {digest, size}]' | tee "$output.json"
+          }
+
+          build_manifest deploy "$RUNNER_TEMP/original" "$GITHUB_SHA" --load -t relay-cn:check
+          build_manifest "$changed" "$RUNNER_TEMP/edited" "$(git hash-object "$changed/cloudflare/src/index.ts")"
+          jq -es '
+            .[0] as $before | .[1] as $after |
+            ($before | length) >= 3 and
+            $before[:-1] == $after[:-1] and
+            $before[-1].digest != $after[-1].digest and
+            $after[-1].size < 1048576
+          ' "$RUNNER_TEMP/original.json" "$RUNNER_TEMP/edited.json"
+      - name: Test the original image and SQLite persistence
+        run: python3 deploy/workerd/smoke.py relay-cn:check
