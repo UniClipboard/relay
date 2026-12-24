@@ -130,6 +130,7 @@ it("provisions a regional node, pins ambiguous quota paths, and drains an existi
     const request = input instanceof Request ? input : new Request(input, init);
     const url = new URL(request.url);
     expect(url.origin).toBe(CLOUD);
+    expect(request.headers.get("Host")).toBe(url.host);
     expect(request.redirect).toBe("manual");
     expect(request.headers.get("Authorization")).toBe(`Bearer ${CREDENTIAL}`);
     expect(request.headers.get("X-Relay-Node-Id")).toBe(NODE);
@@ -294,6 +295,7 @@ it("keeps legacy admission during global registration and closes it after the fi
   const verify = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init);
     expect(request.url).toBe(`${CLOUD}/api/relay/v2/keys/verify`);
+    expect(request.headers.get("Host")).toBe(new URL(CLOUD).host);
     expect(await request.json()).toEqual({ key_hash: await tokenHashHex(ACCESS) });
     const nodeId = request.headers.get("X-Relay-Node-Id");
     expect(request.headers.get("Authorization")).toBe(`Bearer ${nodeId ? CREDENTIAL : legacySecret}`);

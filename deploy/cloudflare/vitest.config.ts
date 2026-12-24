@@ -8,24 +8,14 @@ export default defineConfig({
     cloudflareTest({
       wrangler: { configPath: "./wrangler.jsonc" },
       miniflare: {
+        workers: [{
+          name: "test-cloud-verify",
+          compatibilityDate: "2026-11-23",
+          modules: true,
+          scriptPath: "./test/cloud-verify.js",
+        }],
         serviceBindings: {
-          TEST_CLOUD_VERIFY: async (request) => {
-            if (new URL(request.url).pathname !== "/api/relay/v2/keys/verify" ||
-                request.method !== "POST" ||
-                request.headers.get("Authorization") !== "Bearer test-cloud-secret") {
-              return new Response(null, { status: 401 });
-            }
-            const body = await request.json() as { key_hash?: string; reservation?: { id: string; bytes: number } };
-            if (!/^[a-f0-9]{64}$/.test(body.key_hash ?? "")) return new Response(null, { status: 400 });
-            if (!body.reservation) return Response.json({ allowed: true });
-            if (body.reservation.bytes === 1024) {
-              return Response.json({ error: "monthly_quota_exceeded" }, {
-                status: 429,
-                headers: { "Retry-After": "600" },
-              });
-            }
-            return Response.json({ reserved: true });
-          },
+          TEST_CLOUD_VERIFY: "test-cloud-verify",
         },
         bindings: {
           S3_ENDPOINT: "https://mock-s3.example",

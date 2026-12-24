@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import vector from "../../../vectors/hybrid-relay-v1.json";
 import {
   clearCloudVerifyCache,
+  cloudFetcher,
   isPubKeyAllowed,
   parseAllowedPubKeys,
   verifyAccessKey,
@@ -445,6 +446,26 @@ describe("Cloudflare Worker + Durable Object Direct-to-S3 Relay API", () => {
     expect((await create()).status).toBe(200);
     expect(reservations).toEqual([ciphertext.length]);
     expect(await (await anchor.ownerCall("GET", "/transfers")).json()).toEqual({ transfers: [] });
+  });
+
+  it("uses the target authority for bound Cloud requests and leaves public fetch unchanged", async () => {
+    const input = new Request("https://cloud.example:8443/api/relay/v2/keys/verify", {
+      method: "POST", headers: { Host: "unrelated.example", "X-Relay-Node-Id": "fixture" }, body: "{}",
+      redirect: "manual",
+    });
+    const service = { fetch: async (target: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(target, init);
+      expect(request.headers.get("Host")).toBe("cloud.example:8443");
+      expect(request.headers.get("X-Relay-Node-Id")).toBe("fixture");
+      expect(request.redirect).toBe("manual");
+      expect(request.method).toBe("POST");
+      expect(await request.text()).toBe("{}");
+      return new Response(null, { status: 204 });
+    } } as Fetcher;
+    const response = await cloudFetcher({ CLOUD_VERIFY_SERVICE: service })(input);
+    expect(response.status).toBe(204);
+    expect(input.headers.get("Host")).toBe("unrelated.example");
+    expect(cloudFetcher({})).toBe(globalThis.fetch);
   });
 
   it.each([false, true])("uses the Cloud service for auth and quota on direct COS transfers (quota denied: %s)", async (denied) => {

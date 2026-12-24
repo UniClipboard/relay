@@ -105,10 +105,12 @@ the reservation. Deploy the compatible Cloud verifier and its migration before
 deploying this Worker.
 
 The official production Worker uses the `CLOUD_VERIFY_SERVICE` HTTP service
-binding to call `uc-cloud` for both verification and quota reservations. The
-binding uses the same URL path, bearer secret, request body, and response
-handling. Deployments without the binding call `CLOUD_VERIFY_URL` over HTTP
-as before. A failed call over the binding follows the existing error path.
+binding to call `uc-cloud` for verification, reservations, leases and
+settlements. Relay sets `Host` from the destination URL, including any
+non-default port. This keeps same-origin middleware rewrites inside Cloud.
+The binding preserves the URL path, credentials, payload, timeout and redirect
+policy. Deployments without the binding continue to use HTTP. A failed bound
+call never triggers an additional public fetch from Relay.
 
 #### Registered Official Nodes
 

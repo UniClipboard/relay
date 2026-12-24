@@ -283,7 +283,13 @@ export async function verifyCloudAccessKey(
 
 export function cloudFetcher(env: AuthEnv): typeof fetch {
   const service = env.CLOUD_VERIFY_SERVICE;
-  return service ? (input, init) => service.fetch(input, init) : fetch;
+  if (!service) return fetch;
+  return (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    headers.set("Host", url.host);
+    return service.fetch(input, { ...init, headers });
+  };
 }
 
 function cloudRelayHeaders(secret: string, nodeId?: string): Record<string, string> {
