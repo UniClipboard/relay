@@ -273,9 +273,11 @@ export class LeaseAccountDurableObject extends DurableObject<Env> {
     }
   }
 
-  private async schedule(): Promise<void> {
-    const { due } = this.sql.exec<{ due: number | null }>(`
-      SELECT MIN(due) AS due FROM (
+  private deadlines(now: number) {
+    return this.sql.exec<{ quota: number | null; cleanup: number | null }>(`
+      SELECT MIN(due) AS quota,
+        (SELECT MIN(retain_until_ms) FROM reservations WHERE settled = 1 OR releasable = 0) AS cleanup
+      FROM (
         SELECT MIN(CASE
           WHEN closed = 0 AND (used_bytes + held_bytes) * 10 >= granted_bytes * 7 THEN 0
           WHEN closed = 0 THEN expires_at_ms
@@ -284,11 +286,13 @@ export class LeaseAccountDurableObject extends DurableObject<Env> {
         UNION ALL
         SELECT next_acquire_ms FROM activity WHERE
           (active_until_ms > ? OR acquire_id IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM leases WHERE closed = 0)
-        UNION ALL
-        SELECT MIN(retain_until_ms) FROM reservations WHERE settled = 1 OR releasable = 0
       )
-    `, Date.now()).one();
-    if (due === null) await this.ctx.storage.deleteAlarm();
+    `, now).one();
+  }
+
+  private async schedule({ quota, cleanup } = this.deadlines(Date.now())): Promise<void> {
+    const due = Math.min(quota ?? Infinity, cleanup ?? Infinity);
+    if (due === Infinity) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(Math.max(Date.now(), due));
   }
 
@@ -300,13 +304,15 @@ export class LeaseAccountDurableObject extends DurableObject<Env> {
        (expires_at_ms <= ? OR (used_bytes + held_bytes) * 10 >= granted_bytes * 7)`,
       now
     );
+    const deadlines = this.deadlines(now);
+    if (deadlines.quota === null || deadlines.quota > now) return this.schedule(deadlines);
     const account = this.sql.exec<ActiveAccount>("SELECT * FROM activity WHERE id = 1").toArray()[0];
     if (!account) return;
     // Keep recovery armed before making any remote request.
     await this.arm(now + RETRY_MS);
+    const node = await getNodeRegistry(this.env).getNode().catch(() => null);
+    if (!node) return;
     try {
-      const node = await getNodeRegistry(this.env).getNode();
-      if (!node) return;
       if (!node.enabled || node.draining) this.sql.exec("UPDATE leases SET closed = 1 WHERE closed = 0");
       await this.flushLeases(node, account.subject, now);
       await this.acquire(node, account, now);

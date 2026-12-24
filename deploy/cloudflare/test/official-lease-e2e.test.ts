@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, expect, it, vi } from "vitest";
 import vector from "../../../vectors/hybrid-relay-v1.json";
 import {
@@ -23,6 +23,65 @@ const CHUNK = hexToBytes(vector.transfer.ciphertexts_hex[0]);
 const BYTES = CHUNK.byteLength;
 
 afterEach(() => vi.restoreAllMocks());
+
+it("cleans up local receipts without consulting the registry and preserves the next deadline", async () => {
+  const account = env.LEASE_ACCOUNT_DO.get(env.LEASE_ACCOUNT_DO.idFromName("idle-receipts"));
+  const next = Date.now() + 120_000;
+  const registry = await runInDurableObject(account, (instance, state) => {
+    const bindings = (instance as unknown as { env: Env }).env;
+    const lookup = vi.spyOn(bindings.NODE_REGISTRATION_DO, "get");
+    state.storage.sql.exec("INSERT INTO activity VALUES (1, 'idle-receipts', 'hash', 0, NULL, 0)");
+    state.storage.sql.exec(`INSERT INTO reservations
+      (reservation_id, bytes, releasable, settled, retain_until_ms) VALUES
+      ('direct', 1, 0, 0, 0), ('final', 1, 1, 1, 0), ('held', 1, 1, 0, 0), ('later', 1, 0, 0, ?)`, next);
+    return lookup;
+  });
+  await runInDurableObject(account, (_instance, state) => state.storage.setAlarm(next));
+  expect(await runDurableObjectAlarm(account)).toBe(true);
+  expect(registry).not.toHaveBeenCalled();
+  await runInDurableObject(account, async (_instance, state) => {
+    expect(state.storage.sql.exec("SELECT reservation_id FROM reservations ORDER BY reservation_id").toArray())
+      .toEqual([{ reservation_id: "held" }, { reservation_id: "later" }]);
+    expect(await state.storage.getAlarm()).toBe(next);
+  });
+});
+
+it("rearms receipt cleanup even when cancellation happened before the first reservation", async () => {
+  const account = env.LEASE_ACCOUNT_DO.get(env.LEASE_ACCOUNT_DO.idFromName("late-reservations"));
+  const next = Date.now() + 120_000;
+  await runInDurableObject(account, async (_instance, state) => {
+    state.storage.sql.exec(`INSERT INTO reservations
+      (reservation_id, bytes, releasable, terminal_bytes, settled, retain_until_ms) VALUES
+      ('first', 1, 1, 0, 1, 0), ('later', 1, 1, 0, 1, ?)`, next);
+    await state.storage.setAlarm(next);
+  });
+  expect(await runDurableObjectAlarm(account)).toBe(true);
+  await runInDurableObject(account, async (_instance, state) => {
+    expect(await state.storage.getAlarm()).toBe(next);
+  });
+});
+
+it.each(["missing", "offline"])("backs off a due quota retry when the registry is %s", async (failure) => {
+  const account = env.LEASE_ACCOUNT_DO.get(env.LEASE_ACCOUNT_DO.idFromName(`node-${failure}`));
+  await runInDurableObject(account, async (instance, state) => {
+    const bindings = (instance as unknown as { env: Env }).env;
+    vi.spyOn(bindings.NODE_REGISTRATION_DO, "get").mockReturnValue({
+      getNode: async () => {
+        if (failure === "offline") throw new Error("registry unavailable");
+        return null;
+      },
+    } as unknown as ReturnType<Env["NODE_REGISTRATION_DO"]["get"]>);
+    state.storage.sql.exec("INSERT INTO activity VALUES (1, 'node-unavailable', 'hash', 0, 'pending', 0)");
+    await state.storage.setAlarm(Date.now() + 120_000);
+  });
+  const before = Date.now();
+  expect(await runDurableObjectAlarm(account)).toBe(true);
+  await runInDurableObject(account, async (_instance, state) => {
+    expect(await state.storage.getAlarm()).toBeGreaterThanOrEqual(before + 5000);
+    expect(state.storage.sql.exec("SELECT acquire_id FROM activity").one().acquire_id).toBe("pending");
+    await state.storage.deleteAlarm();
+  });
+});
 
 function envelope(bytes = BYTES) {
   const now = Date.now();

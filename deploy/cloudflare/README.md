@@ -156,6 +156,11 @@ in an active lease uses one full synchronous reservation. A confirmed quota
 denial returns `429 monthly_quota_exceeded`. An unavailable Cloud returns
 `503 quota_unavailable` when local admission cannot proceed.
 
+Receipt cleanup runs locally and schedules the next deadline even if a
+cancellation arrived before the first reservation. Only due quota work needs
+the node registry. If the registry cannot provide the node, the account keeps
+its five-second recovery alarm and any pending acquisition ID.
+
 Move a node to **Draining** in Cloud before retiring it. This stops new transfers
 and sender registrations. Existing upload, download, mailbox read, and receipt
 requests continue to use that origin. Disable the node after its transfers and
