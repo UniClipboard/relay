@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { telemetry, type Reporter } from "./telemetry";
 import {
   ACCESS_KEY_HEADER,
   RESERVATION_CANCEL_HEADER,
@@ -147,7 +148,8 @@ async function handleEdgeDirectUpload(
   storageProfile: StorageProfile,
   forwardedHeaders: Headers,
   authMaxTransferBytes: number | undefined,
-  stub: DurableObjectStub<import("./mailbox-do").MailboxDurableObject>
+  stub: DurableObjectStub<import("./mailbox-do").MailboxDurableObject>,
+  metrics?: Reporter
 ): Promise<Response> {
   if (!hasValidBearerSyntax(request)) {
     return directErr(401, "unauthorized");
@@ -161,7 +163,7 @@ async function handleEdgeDirectUpload(
   }
 
   const r2 = storageProfile === "global" && hasS3Profile(env, "global") ? env.R2_BUCKET : undefined;
-  const s3 = new S3Client(s3Cfg, r2);
+  const s3 = new S3Client(s3Cfg, r2, metrics);
   const startMs = performance.now();
 
   const reader = request.body.getReader();
@@ -344,6 +346,7 @@ async function handleEdgeDirectUpload(
     await scheduleCleanup();
     // Graceful same-RTT downgrade to presigned so quota is never wasted on transient storage failures.
     const downgradeHeaders = new Headers(forwardedHeaders);
+    if (env.POSTHOG_API_KEY) downgradeHeaders.set("X-Internal-Downgraded","1");
     downgradeHeaders.set("Content-Type", "application/json");
     downgradeHeaders.delete("Content-Length");
     return stub.fetch(
@@ -747,233 +750,257 @@ async function handleAuthorityActivate(request: Request, env: RelayEnv): Promise
 
 export default {
   async fetch(request: Request, env: RelayEnv, ctx?: ExecutionContext): Promise<Response> {
-    try {
-      const url = new URL(request.url);
+    const start = env.POSTHOG_API_KEY && new URL(request.url).pathname.startsWith("/v1/relay/") ? Date.now() : 0;
+    let metrics: Reporter;
+    const response = await route();
+    const reporter = metrics ?? (start ? telemetry(env, ctx) : undefined);
+    if (reporter) {
+      if (response.status === 429 || response.status === 503) {
+        try {
+          ctx?.waitUntil(response.clone().json<{error?:string}>()
+            .then(body => reporter.response(response.status,body?.error))
+            .catch(() => reporter.response(response.status)));
+        } catch { reporter.response(response.status); }
+      } else reporter.response(response.status);
+    }
+    return response;
 
-      if (url.pathname === "/healthz") {
-        if (request.method !== "GET" && request.method !== "HEAD") {
-          return Response.json({ error: "method_not_allowed" }, { status: 405 });
-        }
-        const healthHeaders = {
-          "X-Unic-Relay-Inline-Max-Bytes": String(FIXED_INLINE_MAX_BYTES),
-          "X-Unic-Relay-Direct-Max-Bytes": String(FIXED_DIRECT_MAX_BYTES),
-          [SHARED_VERSION_HEADER]: "1",
-        };
-        if (request.method === "HEAD") {
-          return new Response(null, {
-            status: 200,
-            headers: {
-              "Content-Type": "application/json",
-              ...healthHeaders,
+    async function route(): Promise<Response> {
+      try {
+        const url = new URL(request.url);
+
+        if (url.pathname === "/healthz") {
+          if (request.method !== "GET" && request.method !== "HEAD") {
+            return Response.json({ error: "method_not_allowed" }, { status: 405 });
+          }
+          const healthHeaders = {
+            "X-Unic-Relay-Inline-Max-Bytes": String(FIXED_INLINE_MAX_BYTES),
+            "X-Unic-Relay-Direct-Max-Bytes": String(FIXED_DIRECT_MAX_BYTES),
+            [SHARED_VERSION_HEADER]: "1",
+          };
+          if (request.method === "HEAD") {
+            return new Response(null, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json",
+                ...healthHeaders,
+              },
+            });
+          }
+          return Response.json(
+            {
+              status: "ok",
+              service: "hyper-relay",
+              runtime: "cloudflare-workers",
+              storage: "s3-direct",
+              storage_profiles: configuredStorageProfiles(env),
             },
-          });
+            { headers: healthHeaders }
+          );
         }
-        return Response.json(
-          {
-            status: "ok",
-            service: "hyper-relay",
-            runtime: "cloudflare-workers",
-            storage: "s3-direct",
-            storage_profiles: configuredStorageProfiles(env),
-          },
-          { headers: healthHeaders }
-        );
-      }
 
-      if (url.pathname === "/_internal/registration" || url.pathname === "/_internal/registration/state") {
-        return await handleNodeRegistration(request, env, url.pathname.endsWith("/state"));
-      }
-      const prefix = "/v1/relay/mailboxes/";
-      const rawParts = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length).split("/") : [];
-      const isMailboxRead = request.method === "GET" && rawParts.length === 2 &&
-        (rawParts[1] === "events" || rawParts[1] === "transfers");
-      if (isMailboxRead && rawParts[1] === "events" && request.headers.get("Upgrade")?.trim().toLowerCase() !== "websocket") {
-        return Response.json(
-          { error: "upgrade_required", message: "SSE is disabled; upgrade to WebSocket" },
-          { status: 426, headers: { Upgrade: "websocket" } }
-        );
-      }
-
-      const managed = Boolean(env.RELAY_MANAGEMENT_KEY?.trim());
-      const canBootstrap = managed && env.RELAY_ALLOW_LEGACY_BOOTSTRAP === "true" &&
-        url.origin === env.RELAY_ORIGIN &&
-        Boolean(env.CLOUD_VERIFY_URL?.trim() && env.CLOUD_VERIFY_SECRET?.trim());
-      const presentedKey = request.headers.get(ACCESS_KEY_HEADER);
-      if (isMailboxRead && canBootstrap && !presentedKey) {
-        return Response.json({ error: "unauthorized" }, { status: 401 });
-      }
-      const registration = managed ? await getNodeRegistry(env).getAdmissionState() : null;
-      const legacyBootstrap = registration?.awaitingFirstState === true && canBootstrap;
-      const useOfficialNode = registration !== null && !legacyBootstrap;
-      if (useOfficialNode && url.pathname.startsWith("/_internal/")) {
-        return Response.json({ error: "not_found" }, { status: 404 });
-      }
-
-      if (url.pathname === "/_internal/projection") {
-        return handleInternalProjection(request, env);
-      }
-      if (url.pathname === "/_internal/authority") {
-        return handleGetAuthority(request, env);
-      }
-      if (url.pathname === "/_internal/authority/prepare") {
-        return handleAuthorityPrepare(request, env);
-      }
-      if (url.pathname === "/_internal/authority/drain") {
-        return handleAuthorityDrain(request, env);
-      }
-      if (url.pathname === "/_internal/authority/activate") {
-        return handleAuthorityActivate(request, env);
-      }
-
-      const isSharedTransfer = rawParts[1] === "shared-transfers";
-      const isSharedCreate = isSharedTransfer && request.method === "POST" && rawParts.length === 2;
-      const isReservedCreate = request.method === "POST" && rawParts.length === 2 && rawParts[1] === "reserved-transfers";
-      const reservationCancel = request.method === "DELETE" && rawParts.length === 3 && rawParts[1] === "transfers"
-        ? request.headers.get(RESERVATION_CANCEL_HEADER)
-        : null;
-      const isCreateTransfer = request.method === "POST" && rawParts.length === 2 &&
-        (rawParts[1] === "transfers" || isReservedCreate || isSharedCreate);
-
-      const node = useOfficialNode ? registration.node : null;
-      if (useOfficialNode && (!node || (!node.enabled && !node.draining) || node.origin !== url.origin)) {
-        return Response.json({ error: "relay_unavailable" }, { status: 503, headers: { "Retry-After": "5" } });
-      }
-      const authorityManaged = !node && isAuthorityManaged(env);
-      const authority = authorityManaged
-        ? await getAuthorityState(env, isCreateTransfer || reservationCancel !== null)
-        : null;
-
-      if (reservationCancel !== null) {
-        if (reservationCancel !== "1") {
-          return Response.json({ error: "invalid_reservation_cancel" }, { status: 400 });
+        if (url.pathname === "/_internal/registration" || url.pathname === "/_internal/registration/state") {
+          return await handleNodeRegistration(request, env, url.pathname.endsWith("/state"));
         }
-        if (!node && authority?.auth_source !== "local") {
-          return Response.json({ error: "reserved_transfers_unavailable" }, { status: 404 });
+        const prefix = "/v1/relay/mailboxes/";
+        const rawParts = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length).split("/") : [];
+        const isMailboxRead = request.method === "GET" && rawParts.length === 2 &&
+          (rawParts[1] === "events" || rawParts[1] === "transfers");
+        if (isMailboxRead && rawParts[1] === "events" && request.headers.get("Upgrade")?.trim().toLowerCase() !== "websocket") {
+          return Response.json(
+            { error: "upgrade_required", message: "SSE is disabled; upgrade to WebSocket" },
+            { status: 426, headers: { Upgrade: "websocket" } }
+          );
         }
-      }
-      if (isReservedCreate) {
-        if (!validMailboxId(rawParts[0])) {
+
+        const managed = Boolean(env.RELAY_MANAGEMENT_KEY?.trim());
+        const canBootstrap = managed && env.RELAY_ALLOW_LEGACY_BOOTSTRAP === "true" &&
+          url.origin === env.RELAY_ORIGIN &&
+          Boolean(env.CLOUD_VERIFY_URL?.trim() && env.CLOUD_VERIFY_SECRET?.trim());
+        const presentedKey = request.headers.get(ACCESS_KEY_HEADER);
+        if (isMailboxRead && canBootstrap && !presentedKey) {
+          return Response.json({ error: "unauthorized" }, { status: 401 });
+        }
+        const registration = managed ? await getNodeRegistry(env).getAdmissionState() : null;
+        if (start) metrics = telemetry(env, ctx, registration?.node);
+        const legacyBootstrap = registration?.awaitingFirstState === true && canBootstrap;
+        const useOfficialNode = registration !== null && !legacyBootstrap;
+        if (useOfficialNode && url.pathname.startsWith("/_internal/")) {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+
+        if (url.pathname === "/_internal/projection") {
+          return handleInternalProjection(request, env);
+        }
+        if (url.pathname === "/_internal/authority") {
+          return handleGetAuthority(request, env);
+        }
+        if (url.pathname === "/_internal/authority/prepare") {
+          return handleAuthorityPrepare(request, env);
+        }
+        if (url.pathname === "/_internal/authority/drain") {
+          return handleAuthorityDrain(request, env);
+        }
+        if (url.pathname === "/_internal/authority/activate") {
+          return handleAuthorityActivate(request, env);
+        }
+
+        const isSharedTransfer = rawParts[1] === "shared-transfers";
+        const isSharedCreate = isSharedTransfer && request.method === "POST" && rawParts.length === 2;
+        const isReservedCreate = request.method === "POST" && rawParts.length === 2 && rawParts[1] === "reserved-transfers";
+        const reservationCancel = request.method === "DELETE" && rawParts.length === 3 && rawParts[1] === "transfers"
+          ? request.headers.get(RESERVATION_CANCEL_HEADER)
+          : null;
+        const isCreateTransfer = request.method === "POST" && rawParts.length === 2 &&
+          (rawParts[1] === "transfers" || isReservedCreate || isSharedCreate);
+
+        const node = useOfficialNode ? registration.node : null;
+        if (useOfficialNode && (!node || (!node.enabled && !node.draining) || node.origin !== url.origin)) {
+          return Response.json({ error: "relay_unavailable" }, { status: 503, headers: { "Retry-After": "5" } });
+        }
+        const authorityManaged = !node && isAuthorityManaged(env);
+        const authority = authorityManaged
+          ? await getAuthorityState(env, isCreateTransfer || reservationCancel !== null)
+          : null;
+
+        if (reservationCancel !== null) {
+          if (reservationCancel !== "1") {
+            return Response.json({ error: "invalid_reservation_cancel" }, { status: 400 });
+          }
+          if (!node && authority?.auth_source !== "local") {
+            return Response.json({ error: "reserved_transfers_unavailable" }, { status: 404 });
+          }
+        }
+        if (isReservedCreate) {
+          if (!validMailboxId(rawParts[0])) {
+            return Response.json({ error: "invalid_path" }, { status: 400 });
+          }
+          if (authority?.mode === "paused") {
+            return Response.json(
+              { error: "quota_handoff_in_progress" },
+              { status: 503, headers: { "Retry-After": "5" } }
+            );
+          }
+          if (!node && (authority?.mode !== "relay" || authority.auth_source !== "local")) {
+            return Response.json({ error: "reserved_transfers_unavailable" }, { status: 404 });
+          }
+        }
+
+        const authResult =
+          authority && authority.auth_source === "local"
+            ? await verifyLocalAccessKey(presentedKey, env)
+            : await verifyCloudAccessKey(presentedKey, env, { node: node ?? undefined, metrics });
+        if (!authResult.allowed) {
+          return Response.json(
+            { error: authResult.error ?? "unauthorized" },
+            { status: authResult.status || 401 }
+          );
+        }
+        if ((node?.draining || authResult.nodeDraining) &&
+            (isCreateTransfer || (request.method === "PUT" && rawParts.length === 3 && rawParts[1] === "senders"))) {
+          return Response.json({ error: "relay_draining" }, { status: 503, headers: { "Retry-After": "5" } });
+        }
+        if ((isReservedCreate || reservationCancel !== null) && (!authResult.subject || !authResult.cloudKeyHash)) {
+          return Response.json({ error: "forbidden" }, { status: 403 });
+        }
+
+        if (env.RATE_LIMITER && url.pathname.startsWith("/v1/relay/")) {
+          const rateLimitKey =
+            authResult.subject || request.headers.get("CF-Connecting-IP")?.trim() || "anon";
+          const outcome = await env.RATE_LIMITER.limit({ key: rateLimitKey });
+          if (!outcome.success) {
+            return Response.json(
+              { error: "rate_limited" },
+              { status: 429, headers: { "Retry-After": "60" } }
+            );
+          }
+        }
+
+        if (!url.pathname.startsWith(prefix)) {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+        if (rawParts.length < 2 || !validMailboxId(rawParts[0])) {
           return Response.json({ error: "invalid_path" }, { status: 400 });
         }
-        if (authority?.mode === "paused") {
-          return Response.json(
-            { error: "quota_handoff_in_progress" },
-            { status: 503, headers: { "Retry-After": "5" } }
-          );
+
+        // Strip any client-supplied X-Internal-* headers before attaching trusted routing metadata.
+        const forwardedHeaders = new Headers(request.headers);
+        for (const headerName of Array.from(forwardedHeaders.keys())) {
+          if (headerName.toLowerCase().startsWith("x-internal-")) {
+            forwardedHeaders.delete(headerName);
+          }
         }
-        if (!node && (authority?.mode !== "relay" || authority.auth_source !== "local")) {
-          return Response.json({ error: "reserved_transfers_unavailable" }, { status: 404 });
+
+        if (metrics) {
+          forwardedHeaders.set("X-Internal-Started", String(start));
+          if (metrics.identity.node_id) forwardedHeaders.set("X-Internal-Node-ID",metrics.identity.node_id);
+          if (metrics.identity.origin) forwardedHeaders.set("X-Internal-Node-Origin",metrics.identity.origin);
         }
-      }
+        if (node) forwardedHeaders.set("X-Internal-Official-Node", "1");
 
-      const authResult =
-        authority && authority.auth_source === "local"
-          ? await verifyLocalAccessKey(presentedKey, env)
-          : await verifyCloudAccessKey(presentedKey, env, node ? { node } : undefined);
-      if (!authResult.allowed) {
-        return Response.json(
-          { error: authResult.error ?? "unauthorized" },
-          { status: authResult.status || 401 }
-        );
-      }
-      if ((node?.draining || authResult.nodeDraining) &&
-          (isCreateTransfer || (request.method === "PUT" && rawParts.length === 3 && rawParts[1] === "senders"))) {
-        return Response.json({ error: "relay_draining" }, { status: 503, headers: { "Retry-After": "5" } });
-      }
-      if ((isReservedCreate || reservationCancel !== null) && (!authResult.subject || !authResult.cloudKeyHash)) {
-        return Response.json({ error: "forbidden" }, { status: 403 });
-      }
+        const cfCountry = (request as Request & { cf?: { country?: string } }).cf?.country?.toUpperCase();
+        const preferredProfile: StorageProfile = cfCountry === "CN" && hasS3Profile(env, "cn") ? "cn" : "global";
+        const storageProfile = resolveStorageProfile(env, preferredProfile);
+        forwardedHeaders.set("X-Internal-Storage-Profile", storageProfile);
 
-      if (env.RATE_LIMITER && url.pathname.startsWith("/v1/relay/")) {
-        const rateLimitKey =
-          authResult.subject || request.headers.get("CF-Connecting-IP")?.trim() || "anon";
-        const outcome = await env.RATE_LIMITER.limit({ key: rateLimitKey });
-        if (!outcome.success) {
-          return Response.json(
-            { error: "rate_limited" },
-            { status: 429, headers: { "Retry-After": "60" } }
-          );
+        if (authResult.maxTransferBytes && authResult.maxTransferBytes > 0) {
+          forwardedHeaders.set("X-Internal-Max-Transfer-Bytes", String(authResult.maxTransferBytes));
         }
-      }
 
-      if (!url.pathname.startsWith(prefix)) {
-        return Response.json({ error: "not_found" }, { status: 404 });
-      }
-      if (rawParts.length < 2 || !validMailboxId(rawParts[0])) {
-        return Response.json({ error: "invalid_path" }, { status: 400 });
-      }
-
-      // Strip any client-supplied X-Internal-* headers before attaching trusted routing metadata.
-      const forwardedHeaders = new Headers(request.headers);
-      for (const headerName of Array.from(forwardedHeaders.keys())) {
-        if (headerName.toLowerCase().startsWith("x-internal-")) {
-          forwardedHeaders.delete(headerName);
-        }
-      }
-
-      if (node) forwardedHeaders.set("X-Internal-Official-Node", "1");
-
-      const cfCountry = (request as Request & { cf?: { country?: string } }).cf?.country?.toUpperCase();
-      const preferredProfile: StorageProfile = cfCountry === "CN" && hasS3Profile(env, "cn") ? "cn" : "global";
-      const storageProfile = resolveStorageProfile(env, preferredProfile);
-      forwardedHeaders.set("X-Internal-Storage-Profile", storageProfile);
-
-      if (authResult.maxTransferBytes && authResult.maxTransferBytes > 0) {
-        forwardedHeaders.set("X-Internal-Max-Transfer-Bytes", String(authResult.maxTransferBytes));
-      }
-
-      if (isCreateTransfer || isSharedTransfer) {
-        if (authResult.subject) {
-          forwardedHeaders.set("X-Internal-Cloud-Subject", authResult.subject);
-        }
-        if (authResult.cloudKeyHash) {
-          forwardedHeaders.set("X-Internal-Cloud-Key-Hash", authResult.cloudKeyHash);
-        }
-        if (isCreateTransfer && authority) {
-          if (authResult.subject || authResult.cloudKeyHash) {
-            if (authority.mode === "paused") {
-              return Response.json(
-                { error: "quota_handoff_in_progress" },
-                { status: 503, headers: { "Retry-After": "5" } }
-              );
-            }
-            if (authority.mode === "relay") {
-              if (!authResult.subject) {
+        if (isCreateTransfer || isSharedTransfer) {
+          if (authResult.subject) {
+            forwardedHeaders.set("X-Internal-Cloud-Subject", authResult.subject);
+          }
+          if (authResult.cloudKeyHash) {
+            forwardedHeaders.set("X-Internal-Cloud-Key-Hash", authResult.cloudKeyHash);
+          }
+          if (isCreateTransfer && authority) {
+            if (authResult.subject || authResult.cloudKeyHash) {
+              if (authority.mode === "paused") {
                 return Response.json(
                   { error: "quota_handoff_in_progress" },
                   { status: 503, headers: { "Retry-After": "5" } }
                 );
               }
-              forwardedHeaders.set("X-Internal-Authority-Epoch", String(authority.authority_epoch));
+              if (authority.mode === "relay") {
+                if (!authResult.subject) {
+                  return Response.json(
+                    { error: "quota_handoff_in_progress" },
+                    { status: 503, headers: { "Retry-After": "5" } }
+                  );
+                }
+                forwardedHeaders.set("X-Internal-Authority-Epoch", String(authority.authority_epoch));
+              }
             }
           }
         }
-      }
 
-      const mailboxId = rawParts[0];
-      const scope = isSharedTransfer ? sharedObjectScope(mailboxId) : mailboxId;
-      const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(scope));
-      const rawContentType = (request.headers.get("Content-Type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-      const resp =
-        isCreateTransfer && !isReservedCreate && !isSharedTransfer && rawContentType === DIRECT_CONTENT_TYPE
-          ? await handleEdgeDirectUpload(
-              request,
-              env,
-              ctx,
-              mailboxId,
-              storageProfile,
-              forwardedHeaders,
-              authResult.maxTransferBytes,
-              stub
-            )
-          : await stub.fetch(new Request(request, { headers: forwardedHeaders }));
-      if (resp.status === 503 && authorityManaged) {
-        clearAuthorityCache();
+        const mailboxId = rawParts[0];
+        const scope = isSharedTransfer ? sharedObjectScope(mailboxId) : mailboxId;
+        const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(scope));
+        const rawContentType = (request.headers.get("Content-Type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+        const resp =
+          isCreateTransfer && !isReservedCreate && !isSharedTransfer && rawContentType === DIRECT_CONTENT_TYPE
+            ? await handleEdgeDirectUpload(
+                request,
+                env,
+                ctx,
+                mailboxId,
+                storageProfile,
+                forwardedHeaders,
+                authResult.maxTransferBytes,
+                stub,
+                metrics
+              )
+            : await stub.fetch(new Request(request, { headers: forwardedHeaders }));
+        if (resp.status === 503 && authorityManaged) {
+          clearAuthorityCache();
+        }
+        return resp;
+      } catch {
+        console.error({ message: "unhandled worker error" });
+        return Response.json({ error: "internal_error" }, { status: 500 });
       }
-      return resp;
-    } catch {
-      console.error({ message: "unhandled worker error" });
-      return Response.json({ error: "internal_error" }, { status: 500 });
     }
   },
 } satisfies ExportedHandler<RelayEnv>;

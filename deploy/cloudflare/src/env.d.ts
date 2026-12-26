@@ -4,6 +4,12 @@
 // dual-region S3 object storage configuration, and optional rate limiting that
 // are intentionally omitted from top-level version-controlled wrangler.jsonc.
 interface Env {
+  POSTHOG_API_KEY?: string;
+  POSTHOG_HOST?: string;
+  POSTHOG_FLUSH_INTERVAL_SEC?: string;
+  RELAY_NODE_ID?: string;
+  RELAY_REGION?: string;
+  RELAY_RUNTIME?: string;
   RELAY_ACCESS_KEY?: string;
   RELAY_MANAGEMENT_KEY?: string;
   RELAY_ALLOW_LEGACY_BOOTSTRAP?: string;

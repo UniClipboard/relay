@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import type { Reporter } from "./telemetry";
 /**
  * Shared credential & admission helpers for Cloudflare Workers.
  * Mirrors the Go `internal/auth` policy semantics:
@@ -165,6 +166,7 @@ export async function verifyCloudAccessKey(
     nowMs?: number;
     fetchFn?: typeof fetch;
     node?: OfficialRelayNode;
+    metrics?: Reporter;
   }
 ): Promise<AccessKeyResult> {
   const node = options?.node;
@@ -197,9 +199,11 @@ export async function verifyCloudAccessKey(
 
   const cached = getCachedCloudDecision(cacheKey, nowMs);
   if (cached) {
+    options?.metrics?.count("cloud_verify_cache_hit");
     return cached;
   }
 
+  options?.metrics?.count("cloud_verify_cache_miss");
   const configuredTtl = parsePositiveInt(env.CLOUD_VERIFY_CACHE_TTL_SEC, DEFAULT_CLOUD_VERIFY_CACHE_TTL_SEC);
   const cacheTtlSec = node ? Math.min(configuredTtl, 300) : configuredTtl;
   const fetchFn = options?.fetchFn ?? cloudFetcher(env);
@@ -207,6 +211,7 @@ export async function verifyCloudAccessKey(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CLOUD_VERIFY_TIMEOUT_MS);
 
+  const started = options?.metrics ? performance.now() : 0;
   let resp: Response;
   try {
     resp = await timeRelayStep("cloud_verify", () => fetchFn(verifyUrl, {
@@ -217,12 +222,15 @@ export async function verifyCloudAccessKey(
       signal: controller.signal,
     }));
   } catch {
+    options?.metrics?.count("cloud_verify_err");
     return { allowed: false, status: 503, error: "auth_unavailable" };
   } finally {
     clearTimeout(timer);
+    options?.metrics?.duration("cloud_verify_ms",performance.now()-started);
   }
 
   if (resp.status !== 200) {
+    options?.metrics?.count("cloud_verify_err");
     return { allowed: false, status: 503, error: "auth_unavailable" };
   }
 
@@ -238,10 +246,12 @@ export async function verifyCloudAccessKey(
   try {
     parsed = (await resp.json()) as typeof parsed;
   } catch {
+    options?.metrics?.count("cloud_verify_err");
     return { allowed: false, status: 503, error: "auth_unavailable" };
   }
 
   if (typeof parsed?.allowed !== "boolean") {
+    options?.metrics?.count("cloud_verify_err");
     return { allowed: false, status: 503, error: "auth_unavailable" };
   }
 

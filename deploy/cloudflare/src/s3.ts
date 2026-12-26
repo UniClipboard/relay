@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import type { Reporter } from "./telemetry";
 /**
  * AWS Signature Version 4 (SigV4) client for
  * Cloudflare Workers using Web Crypto. Supports Tencent COS, Cloudflare R2,
@@ -156,7 +157,8 @@ export class S3Client {
 
   constructor(
     private readonly cfg: S3Config,
-    private readonly r2?: R2Bucket
+    private readonly r2?: R2Bucket,
+    private readonly metrics?: Reporter
   ) {
     this.endpointUrl = parseEndpointUrl(cfg.endpoint);
     this.publicEndpointUrl = cfg.publicEndpoint ? parseEndpointUrl(cfg.publicEndpoint) : this.endpointUrl;
@@ -238,20 +240,39 @@ export class S3Client {
     };
   }
 
+  private async measure<T>(method: string, operation: () => Promise<T>): Promise<T> {
+    if (!this.metrics) return operation();
+    const start = performance.now();
+    try {
+      const result = await operation();
+      if (result === null) this.metrics.count("storage_err_permanent");
+      return result;
+    } catch (err) {
+      const permanent = err instanceof S3Error && err.status < 500 && ![408,429].includes(err.status);
+      this.metrics.count(method === "delete" ? "orphan_cleanup_failed" :
+        permanent ? "storage_err_permanent" : "storage_err_transient");
+      throw err;
+    } finally {
+      if (method !== "delete") this.metrics.duration("storage_"+method+"_ms",performance.now()-start);
+    }
+  }
+
   async headObject(key: string, nowMs = Date.now()): Promise<ObjectMeta | null> {
-    if (this.r2) {
-      const obj = await this.r2.head(key);
-      if (!obj) return null;
-      return objectMeta(obj.size, obj.etag);
-    }
-    const resp = await this.signedFetch("HEAD", key, nowMs);
-    if (resp.status === 404) return null;
-    if (resp.status !== 200) {
-      throw new S3Error(`S3 HEAD failed with status ${resp.status}`, resp.status);
-    }
-    // Missing metadata must not turn into a zero-byte upload and trigger destructive rejection.
-    const length = resp.headers.get("Content-Length") ?? "";
-    return objectMeta(/^\d+$/.test(length) ? Number(length) : NaN, resp.headers.get("ETag"));
+    return this.measure("head", async () => {
+      if (this.r2) {
+        const obj = await this.r2.head(key);
+        if (!obj) return null;
+        return objectMeta(obj.size, obj.etag);
+      }
+      const resp = await this.signedFetch("HEAD", key, nowMs);
+      if (resp.status === 404) return null;
+      if (resp.status !== 200) {
+        throw new S3Error(`S3 HEAD failed with status ${resp.status}`, resp.status);
+      }
+      // Missing metadata must not turn into a zero-byte upload and trigger destructive rejection.
+      const length = resp.headers.get("Content-Length") ?? "";
+      return objectMeta(/^\d+$/.test(length) ? Number(length) : NaN, resp.headers.get("ETag"));
+    });
   }
 
   async putObject(
@@ -261,34 +282,36 @@ export class S3Client {
     nowMs = Date.now(),
     timeoutMs = STORAGE_REQUEST_TIMEOUT_MS
   ): Promise<string> {
-    if (this.r2) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const putPromise = this.r2.put(key, body, { sha256: bytesToHex(digest) });
-      // Prevent unhandled rejection if r2.put() settles after the deadline has elapsed;
-      // callers keep fallback cleanup queued on status 408 to delete any late-created object.
-      void putPromise.then(() => undefined, () => undefined);
-      try {
-        const obj = await Promise.race([
-          putPromise,
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new S3Error("R2 PUT timed out", 408)), timeoutMs);
-          }),
-        ]);
-        if (!obj) {
-          throw new S3Error("R2 PUT returned no object", 502);
+    return this.measure("put", async () => {
+      if (this.r2) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const putPromise = this.r2.put(key, body, { sha256: bytesToHex(digest) });
+        // Prevent unhandled rejection if r2.put() settles after the deadline has elapsed;
+        // callers keep fallback cleanup queued on status 408 to delete any late-created object.
+        void putPromise.then(() => undefined, () => undefined);
+        try {
+          const obj = await Promise.race([
+            putPromise,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new S3Error("R2 PUT timed out", 408)), timeoutMs);
+            }),
+          ]);
+          if (!obj) {
+            throw new S3Error("R2 PUT returned no object", 502);
+          }
+          return obj.etag.replace(/^"|"$/g, "");
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
         }
-        return obj.etag.replace(/^"|"$/g, "");
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
       }
-    }
-    const resp = await this.signedFetch("PUT", key, nowMs, { "x-amz-content-sha256": bytesToHex(digest) }, body, timeoutMs);
-    const etag = (resp.headers.get("ETag") ?? "").replace(/^"|"$/g, "");
-    await resp.body?.cancel();
-    if (!resp.ok) {
-      throw new S3Error(`S3 PUT failed with status ${resp.status}`, resp.status);
-    }
-    return etag;
+      const resp = await this.signedFetch("PUT", key, nowMs, { "x-amz-content-sha256": bytesToHex(digest) }, body, timeoutMs);
+      const etag = (resp.headers.get("ETag") ?? "").replace(/^"|"$/g, "");
+      await resp.body?.cancel();
+      if (!resp.ok) {
+        throw new S3Error(`S3 PUT failed with status ${resp.status}`, resp.status);
+      }
+      return etag;
+    });
   }
 
   async putObjectStream(
@@ -299,70 +322,76 @@ export class S3Client {
     nowMs = Date.now(),
     timeoutMs = STORAGE_REQUEST_TIMEOUT_MS
   ): Promise<string> {
-    if (this.r2) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const putPromise = this.r2.put(key, body, { sha256: digestHex });
-      void putPromise.then(() => undefined, () => undefined);
-      try {
-        const obj = await Promise.race([
-          putPromise,
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new S3Error("R2 PUT timed out", 408)), timeoutMs);
-          }),
-        ]);
-        if (!obj) {
-          throw new S3Error("R2 PUT returned no object", 502);
+    return this.measure("put", async () => {
+      if (this.r2) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const putPromise = this.r2.put(key, body, { sha256: digestHex });
+        void putPromise.then(() => undefined, () => undefined);
+        try {
+          const obj = await Promise.race([
+            putPromise,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new S3Error("R2 PUT timed out", 408)), timeoutMs);
+            }),
+          ]);
+          if (!obj) {
+            throw new S3Error("R2 PUT returned no object", 502);
+          }
+          return obj.etag.replace(/^"|"$/g, "");
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
         }
-        return obj.etag.replace(/^"|"$/g, "");
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
       }
-    }
-    const resp = await this.signedFetch(
-      "PUT",
-      key,
-      nowMs,
-      {
-        "content-length": String(contentLength),
-        "x-amz-content-sha256": digestHex,
-      },
-      body,
-      timeoutMs
-    );
-    const etag = (resp.headers.get("ETag") ?? "").replace(/^"|"$/g, "");
-    await resp.body?.cancel();
-    if (!resp.ok) {
-      throw new S3Error(`S3 PUT failed with status ${resp.status}`, resp.status);
-    }
-    return etag;
+      const resp = await this.signedFetch(
+        "PUT",
+        key,
+        nowMs,
+        {
+          "content-length": String(contentLength),
+          "x-amz-content-sha256": digestHex,
+        },
+        body,
+        timeoutMs
+      );
+      const etag = (resp.headers.get("ETag") ?? "").replace(/^"|"$/g, "");
+      await resp.body?.cancel();
+      if (!resp.ok) {
+        throw new S3Error(`S3 PUT failed with status ${resp.status}`, resp.status);
+      }
+      return etag;
+    });
   }
 
   async deleteObject(key: string, nowMs = Date.now()): Promise<void> {
-    if (this.r2) {
-      await this.r2.delete(key);
-      return;
-    }
-    const resp = await this.signedFetch("DELETE", key, nowMs);
-    if (resp.status === 404 || resp.ok) {
-      return;
-    }
-    throw new S3Error(`S3 DELETE failed with status ${resp.status}`, resp.status);
+    return this.measure("delete", async () => {
+      if (this.r2) {
+        await this.r2.delete(key);
+        return;
+      }
+      const resp = await this.signedFetch("DELETE", key, nowMs);
+      if (resp.status === 404 || resp.ok) {
+        return;
+      }
+      throw new S3Error(`S3 DELETE failed with status ${resp.status}`, resp.status);
+    });
   }
 
   async copyObject(sourceKey: string, targetKey: string, etag: string): Promise<void> {
-    const resp = await this.signedFetch("PUT", targetKey, Date.now(), {
-      "x-amz-copy-source": encodeUriPath(`/${this.cfg.bucket}/${sourceKey}`),
-      "x-amz-copy-source-if-match": `"${etag}"`,
-      "x-amz-metadata-directive": "REPLACE",
+    return this.measure("copy", async () => {
+      const resp = await this.signedFetch("PUT", targetKey, Date.now(), {
+        "x-amz-copy-source": encodeUriPath(`/${this.cfg.bucket}/${sourceKey}`),
+        "x-amz-copy-source-if-match": `"${etag}"`,
+        "x-amz-metadata-directive": "REPLACE",
+      });
+      if (resp.status !== 200) {
+        await resp.body?.cancel();
+        throw new S3Error(`S3 COPY failed with status ${resp.status}`, resp.status);
+      }
+      // A 200 can carry an Error document. Parse the entire result before publishing the snapshot.
+      if (!validCopyResult(await readLimited(resp.body, 64 * 1024))) {
+        throw new S3Error("Invalid S3 copy result", resp.status, "invalid_copy_result");
+      }
     });
-    if (resp.status !== 200) {
-      await resp.body?.cancel();
-      throw new S3Error(`S3 COPY failed with status ${resp.status}`, resp.status);
-    }
-    // A 200 can carry an Error document. Parse the entire result before publishing the snapshot.
-    if (!validCopyResult(await readLimited(resp.body, 64 * 1024))) {
-      throw new S3Error("Invalid S3 copy result", resp.status, "invalid_copy_result");
-    }
   }
 
   async deleteTransfer(
