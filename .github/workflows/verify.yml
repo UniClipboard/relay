@@ -1,6 +1,7 @@
 name: Verify Relay v2
 
 on:
+  merge_group:
   pull_request:
   push:
     branches: [main]
@@ -10,6 +11,25 @@ permissions:
   contents: read
 
 jobs:
+  relay-contract:
+    name: relay-contract
+    needs: [go, cloudflare-worker, docker]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - name: Require provider suites and container smoke
+        env:
+          RESULTS: ${{ join(needs.*.result, ',') }}
+        run: test "$RESULTS" = success,success,success
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/relay-contract
+
   go:
     name: Go fmt, vet & race tests
     runs-on: ubuntu-latest
@@ -52,7 +72,7 @@ jobs:
   china-relay:
     name: Standalone China Relay
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: cloudflare-worker
+    needs: [cloudflare-worker, relay-contract]
     permissions:
       contents: read
       packages: write
@@ -64,7 +84,7 @@ jobs:
   deploy-production:
     name: Deploy production Cloudflare Worker
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: cloudflare-worker
+    needs: [cloudflare-worker, relay-contract]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:

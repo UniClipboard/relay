@@ -1,0 +1,431 @@
+openapi: 3.1.0
+info:
+  title: UniClipboard Hyper Relay — shared self-hosted contract
+  version: 1.0.0
+  description: >-
+    Common surface of the Go and Cloudflare deployments. API v2 is the
+    product name. The URL prefix stays /v1. This document describes new servers,
+    not the full range of legacy responses accepted by clients. See README.md.
+servers:
+  - url: https://relay.example.invalid
+x-relay:
+  appliesTo: [go-standalone, worker-standalone]
+  eventSchema: '#/components/schemas/EventFrame'
+  instanceAdmission: X-Unic-Relay-Key
+  requiredWhen: 'Configured shared key on every mailbox operation, in addition to operation security'
+  ttlSeconds: min(effectiveDefaultSeconds, effectiveMaxSeconds)
+  fixture: vectors/hybrid-relay-v1.json
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      responses:
+        '200':
+          description: Health
+          headers: &capabilities
+            X-Unic-Relay-TTL: {$ref: '#/components/headers/Retention'}
+            X-Unic-Relay-Inline-Max-Bytes: {$ref: '#/components/headers/InlineBytes'}
+            X-Unic-Relay-Direct-Max-Bytes: {$ref: '#/components/headers/DirectBytes'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Health'}
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+    head:
+      operationId: headHealth
+      responses:
+        '200':
+          description: Health headers without a body
+          headers: *capabilities
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+  /v1/relay/mailboxes/{mailbox_id}/senders/{token_hash}:
+    parameters:
+      - {$ref: '#/components/parameters/Mailbox'}
+      - {$ref: '#/components/parameters/TokenHash'}
+      - {$ref: '#/components/parameters/InstanceKey'}
+    put:
+      operationId: registerSender
+      security:
+        - {PublicKey: [], Timestamp: [], Nonce: [], Signature: []}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Sender'}
+      responses:
+        '204':
+          description: Success without a body
+          headers: *capabilities
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: revokeSender
+      security:
+        - {PublicKey: [], Timestamp: [], Nonce: [], Signature: []}
+      responses:
+        '204':
+          description: Success without a body
+          headers: *capabilities
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+  /v1/relay/mailboxes/{mailbox_id}/events:
+    parameters:
+      - {$ref: '#/components/parameters/Mailbox'}
+      - {$ref: '#/components/parameters/InstanceKey'}
+    get:
+      operationId: subscribe
+      security:
+        - {PublicKey: [], Timestamp: [], Nonce: [], Signature: []}
+      parameters:
+        - {name: Upgrade, in: header, required: true, schema: {type: string, const: websocket}}
+        - {name: inline, in: query, schema: {type: string, const: '1'}}
+        - {name: Last-Event-ID, in: header, schema: {type: string, pattern: '^[0-9]+$'}}
+      x-relay-event: '#/components/schemas/EventFrame'
+      responses:
+        '101':
+          description: WebSocket upgrade
+          headers:
+            X-Unic-Relay-TTL: {$ref: '#/components/headers/Retention'}
+            X-Unic-Relay-Inline-Max-Bytes: {$ref: '#/components/headers/InlineBytes'}
+            X-Unic-Relay-Direct-Max-Bytes: {$ref: '#/components/headers/DirectBytes'}
+            Cache-Control: {required: true, schema: {type: string, const: no-store}}
+            X-Unic-Relay-Subscription-ID: {$ref: '#/components/headers/Subscription'}
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: unsubscribe
+      security:
+        - {PublicKey: [], Timestamp: [], Nonce: [], Signature: []}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Unsubscribe'}
+      responses:
+        '204':
+          description: Success without a body
+          headers: *capabilities
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+  /v1/relay/mailboxes/{mailbox_id}/transfers:
+    parameters:
+      - {$ref: '#/components/parameters/Mailbox'}
+      - {$ref: '#/components/parameters/InstanceKey'}
+    post:
+      operationId: createTransfer
+      security:
+        - {Delivery: []}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Envelope'}
+          application/vnd.unic.relay-inline-v1:
+            schema: {type: string, format: binary}
+          application/vnd.unic.relay-direct-v1:
+            schema: {type: string, format: binary}
+      responses:
+        '200':
+          description: Created
+          headers: *capabilities
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Created'}
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+    get:
+      operationId: listTransfers
+      security:
+        - {PublicKey: [], Timestamp: [], Nonce: [], Signature: []}
+      responses:
+        '200':
+          description: TransferList
+          headers: *capabilities
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TransferList'}
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+  /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}/upload-url:
+    parameters:
+      - {$ref: '#/components/parameters/Mailbox'}
+      - {$ref: '#/components/parameters/Transfer'}
+      - {$ref: '#/components/parameters/Index'}
+      - {$ref: '#/components/parameters/InstanceKey'}
+    post:
+      operationId: refreshUpload
+      security:
+        - {Delivery: []}
+      responses:
+        '200':
+          description: PutGrant
+          headers: *capabilities
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PutGrant', unevaluatedProperties: false}
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+  /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}/commit:
+    parameters:
+      - {$ref: '#/components/parameters/Mailbox'}
+      - {$ref: '#/components/parameters/Transfer'}
+      - {$ref: '#/components/parameters/Index'}
+      - {$ref: '#/components/parameters/InstanceKey'}
+    post:
+      operationId: commitChunk
+      security:
+        - {Delivery: []}
+      responses:
+        '204':
+          description: Success without a body
+          headers: *capabilities
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+  /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}:
+    parameters:
+      - {$ref: '#/components/parameters/Mailbox'}
+      - {$ref: '#/components/parameters/Transfer'}
+      - {$ref: '#/components/parameters/Index'}
+      - {$ref: '#/components/parameters/InstanceKey'}
+    get:
+      operationId: downloadChunk
+      description: Use Accept application/octet-stream for inline ciphertext. An inline download requires Cache-Control no-store.
+      security:
+        - {PublicKey: [], Timestamp: [], Nonce: [], Signature: []}
+      responses:
+        '200':
+          description: GetGrant
+          headers: *capabilities
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GetGrant'}
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+  /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/ack:
+    parameters:
+      - {$ref: '#/components/parameters/Mailbox'}
+      - {$ref: '#/components/parameters/Transfer'}
+      - {$ref: '#/components/parameters/InstanceKey'}
+    post:
+      operationId: ackTransfer
+      security:
+        - {PublicKey: [], Timestamp: [], Nonce: [], Signature: []}
+      responses:
+        '204':
+          description: Success without a body
+          headers: *capabilities
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+  /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}:
+    parameters:
+      - {$ref: '#/components/parameters/Mailbox'}
+      - {$ref: '#/components/parameters/Transfer'}
+      - {$ref: '#/components/parameters/InstanceKey'}
+    delete:
+      operationId: deleteTransfer
+      security:
+        - {PublicKey: [], Timestamp: [], Nonce: [], Signature: []}
+        - {Delivery: []}
+      responses:
+        '204':
+          description: Success without a body
+          headers: *capabilities
+        '4XX': {$ref: '#/components/responses/Error'}
+        '5XX': {$ref: '#/components/responses/Error'}
+
+components:
+  securitySchemes:
+    PublicKey: {type: apiKey, in: header, name: X-Unic-PubKey}
+    Timestamp: {type: apiKey, in: header, name: X-Unic-Timestamp}
+    Nonce: {type: apiKey, in: header, name: X-Unic-Nonce}
+    Signature: {type: apiKey, in: header, name: X-Unic-Sig}
+    Delivery: {type: http, scheme: bearer, bearerFormat: opaque}
+  parameters:
+    Mailbox:
+      name: mailbox_id
+      in: path
+      required: true
+      schema: {type: string, pattern: '^[a-z2-7]{32}$'}
+    TokenHash:
+      name: token_hash
+      in: path
+      required: true
+      schema: {type: string, pattern: '^[0-9a-f]{64}$'}
+    Transfer:
+      name: transfer_id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/TransferId'}
+    Index:
+      name: index
+      in: path
+      required: true
+      schema: {type: integer, minimum: 0, maximum: 4095}
+    InstanceKey:
+      name: X-Unic-Relay-Key
+      in: header
+      description: Required when a shared access key is configured. Never log this value.
+      schema: {type: string, minLength: 1}
+  headers:
+    Retention:
+      required: true
+      description: Effective self-hosted lifetime in whole seconds. Compare numerically to the fixture configuration.
+      schema: {type: string, pattern: '^[1-9][0-9]*$'}
+    InlineBytes:
+      required: true
+      schema: {type: string, const: '65536'}
+    DirectBytes:
+      required: true
+      schema: {type: string, const: '2097168'}
+    Subscription:
+      description: Required on a successful inline subscription.
+      schema: {type: string, pattern: '^[0-9a-f]{32}$'}
+  responses:
+    Error:
+      description: Failure. Match the exact HTTP status and error code in the scenario.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error: {type: string, minLength: 1}
+        message: {type: string}
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status, service, storage]
+      properties:
+        status: {const: ok}
+        service: {const: hyper-relay}
+        storage: {const: s3-direct}
+        runtime: {const: cloudflare-workers}
+        storage_profiles: {type: array, items: {enum: [global, cn]}}
+    TransferId: {type: string, pattern: '^[0-9a-f]{16,64}$'}
+    Milliseconds: {type: integer, minimum: 1, maximum: 9007199254740991}
+    Base64URL: {type: string, pattern: '^[A-Za-z0-9_-]+$'}
+    Sender:
+      type: object
+      additionalProperties: false
+      properties:
+        max_bytes: {type: integer, minimum: 0}
+    Unsubscribe:
+      type: object
+      additionalProperties: false
+      required: [subscription_id]
+      properties:
+        subscription_id: {type: string, minLength: 1, maxLength: 128}
+    Envelope:
+      type: object
+      additionalProperties: false
+      required: [v, transfer_id, sender_id, recipient_id, created_ms, expires_ms, chunk_size, total_chunks, total_ciphertext_bytes, eph_pub, wrapped_cek, chunk_hashes, sig]
+      properties:
+        v: {const: 1}
+        transfer_id: {$ref: '#/components/schemas/TransferId'}
+        sender_id: {type: string, minLength: 1}
+        recipient_id: {type: string, minLength: 1}
+        created_ms: {$ref: '#/components/schemas/Milliseconds'}
+        expires_ms: {$ref: '#/components/schemas/Milliseconds'}
+        chunk_size: {type: integer, minimum: 1, maximum: 4194304}
+        total_chunks: {type: integer, minimum: 1, maximum: 4096}
+        total_ciphertext_bytes: {type: integer, minimum: 1}
+        eph_pub: {$ref: '#/components/schemas/Base64URL'}
+        wrapped_cek: {$ref: '#/components/schemas/Base64URL'}
+        chunk_hashes:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items: {$ref: '#/components/schemas/Base64URL'}
+        sig: {$ref: '#/components/schemas/Base64URL'}
+      allOf:
+        - if: {properties: {total_chunks: {const: 1}}}
+          then: {properties: {chunk_size: {maximum: 2097152}}}
+          else: {properties: {chunk_size: {minimum: 262144}}}
+    Grant:
+      type: object
+      required: [method, url, expires_at_ms]
+      properties:
+        url: {type: string, format: uri}
+        headers: {type: object, additionalProperties: {type: string}}
+        expires_at_ms: {$ref: '#/components/schemas/Milliseconds'}
+    PutGrant:
+      allOf:
+        - {$ref: '#/components/schemas/Grant'}
+        - properties: {method: {const: PUT}}
+    IndexedPutGrant:
+      unevaluatedProperties: false
+      allOf:
+        - {$ref: '#/components/schemas/PutGrant'}
+        - required: [index]
+          properties: {index: {type: integer, minimum: 0, maximum: 4095}}
+    GetGrant:
+      unevaluatedProperties: false
+      allOf:
+        - {$ref: '#/components/schemas/Grant'}
+        - required: [size]
+          properties: {method: {const: GET}, size: {type: integer, minimum: 1}}
+    Created:
+      type: object
+      additionalProperties: false
+      required: [transfer_id, expires_at_ms, max_chunk_bytes, upload_mode]
+      properties:
+        transfer_id: {$ref: '#/components/schemas/TransferId'}
+        expires_at_ms: {$ref: '#/components/schemas/Milliseconds'}
+        max_chunk_bytes: {type: integer, minimum: 1}
+        upload_mode: {enum: [inline, direct, presigned]}
+        upload_urls:
+          type: array
+          items: {$ref: '#/components/schemas/IndexedPutGrant'}
+      if: {properties: {upload_mode: {const: presigned}}}
+      then: {required: [upload_urls]}
+      else: {properties: {upload_urls: {maxItems: 0}}}
+    TransferList:
+      type: object
+      additionalProperties: false
+      required: [transfers]
+      properties:
+        transfers:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [transfer_id, envelope, available_bitmap, expires_at_ms]
+            properties:
+              transfer_id: {$ref: '#/components/schemas/TransferId'}
+              envelope: {$ref: '#/components/schemas/Envelope'}
+              available_bitmap: {$ref: '#/components/schemas/Base64URL'}
+              expires_at_ms: {$ref: '#/components/schemas/Milliseconds'}
+    EventFrame:
+      type: object
+      additionalProperties: false
+      required: [id, event, data]
+      properties:
+        id: {type: string, pattern: '^[0-9]+$'}
+        event: {enum: [transfer_announced, chunk_ready]}
+        data:
+          type: object
+          additionalProperties: false
+          required: [event, transfer_id]
+          properties:
+            id: {type: string}
+            event: {type: string}
+            transfer_id: {$ref: '#/components/schemas/TransferId'}
+            envelope: {$ref: '#/components/schemas/Envelope'}
+            chunk_index: {type: integer, minimum: 0, maximum: 4095}
+            available_bitmap: {$ref: '#/components/schemas/Base64URL'}
+            expires_at_ms: {$ref: '#/components/schemas/Milliseconds'}
+            inline_chunk_b64: {$ref: '#/components/schemas/Base64URL'}
+            download_grant: {$ref: '#/components/schemas/GetGrant'}
+      oneOf:
+        - properties:
+            event: {const: transfer_announced}
+            data: {required: [envelope], properties: {event: {const: transfer_announced}}}
+        - properties:
+            event: {const: chunk_ready}
+            data: {required: [chunk_index], properties: {event: {const: chunk_ready}}}

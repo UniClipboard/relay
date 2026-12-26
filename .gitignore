@@ -24,3 +24,6 @@ deploy/cloudflare/worker-configuration.d.ts
 # Standalone Relay state and local credentials
 relay.env
 /deploy/workerd/state/
+
+# Local verification reports
+/.artifacts/

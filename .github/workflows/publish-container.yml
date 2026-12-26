@@ -17,7 +17,21 @@ permissions:
   packages: write
 
 jobs:
+  verify-contract:
+    name: Verify contract before publishing
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/relay-contract
+
   publish:
+    needs: verify-contract
     name: Build and push hyper-relay
     runs-on: ubuntu-latest
     env:

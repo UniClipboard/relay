@@ -18,6 +18,14 @@ Before committing Cloudflare Worker changes (`deploy/cloudflare`), run:
 
 Changes to container packaging (`Dockerfile`, `docker-compose.yml`) must pass a local `docker build` and `/healthz` smoke check.
 
+## Public Relay changes
+
+Update [the shared contract](api/relay/README.md) for public HTTP or event
+changes, including headers, errors and conditional variants. Run
+`api/relay/run.sh` against both implementations. Keep intentional differences
+in the extension catalog. Regenerate the endpoint table with
+`uv run --python 3.13 api/relay/check.py --write`.
+
 ## Architecture
 
 - Keep `hyper-relay` and future `p2p-relay` strictly decoupled as independent headless microservices with no Web UI.

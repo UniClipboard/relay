@@ -1,0 +1,82 @@
+version: 1
+common:
+  providers: [go-standalone, worker-standalone]
+  operationCoverage: all
+  instanceAdmission: [anonymous-instance, shared-key]
+  forbiddenEvidence: [credentials, signature, raw_identifiers, presigned_urls, payloads, request_headers]
+  cases:
+    - id: retention
+      fixtures:
+        - {default_s: 600, max_s: 1800, advertised_s: 600}
+        - {default_s: 3456000, max_s: 2592000, advertised_s: 2592000}
+        - {default_s: 86400, max_s: 172800, advertised_s: 86400}
+      operations: [getHealth, headHealth, registerSender, subscribe, createTransfer, listTransfers, ackTransfer]
+      checks:
+        - "Both health methods agree, HEAD has no body, and every nominal success carries exactly one TTL, inline limit and direct limit."
+        - "Preserve the client expiry for transfers within policy. Clamp longer transfers to the server maximum."
+        - "Verify expiry on a short-lived transfer without waiting for a multi-day soak."
+    - id: admission
+      operations: [registerSender, revokeSender, createTransfer, listTransfers, deleteTransfer]
+      checks:
+        - "With instance gating, a missing key fails before mailbox access. A valid key alone cannot authorize delivery."
+        - "A valid owner registers a sender. Replaying the same owner nonce fails without another mutation."
+        - "A revoked sender cannot create. A different registered sender cannot delete another sender's transfer."
+    - id: presigned-round-trip
+      operations: [createTransfer, refreshUpload, commitChunk, listTransfers, downloadChunk, ackTransfer, deleteTransfer]
+      checks:
+        - "Create two chunks. Check grants, upload to isolated S3, commit and read back exact bytes. Compare logical chunk sets, not signed URLs."
+        - "Commit before upload must not mark a chunk available. ACK twice with fresh owner nonces returns 204 twice."
+        - "After ACK or DELETE, listing excludes the item and a fresh download request returns 404. Verify eventual object cleanup separately."
+    - id: events
+      operations: [subscribe, unsubscribe, createTransfer, commitChunk, downloadChunk]
+      checks:
+        - "Authenticate WebSocket upgrade, verify 101 with no-store, exercise text ping/pong and require a subscription ID for inline=1."
+        - "Deliver inline and direct frames. Validate event shape, ID, bitmap and transfer binding. An unsubscribed stream cannot receive subsequent events."
+        - "Reconnect with Last-Event-ID. No replay frame may expose a live grant or inline payload."
+    - id: malformed-frames
+      operations: [createTransfer, downloadChunk]
+      checks:
+        - "With a registered token, reject truncated inline and direct frame prefixes with 400 invalid_inline_frame and 400 invalid_direct_frame respectively."
+        - "An out-of-range chunk index returns 400 invalid_chunk_index. Neither case creates storage or advances the bitmap."
+extensions:
+  - id: legacy-sse
+    providers: [go-standalone]
+    selector: "GET events without a WebSocket upgrade"
+    other: "Worker returns 426 upgrade_required. Assert the hop-by-hop Upgrade field inside ws-events.test.ts."
+  - id: shared-upload
+    providers: [worker-standalone, worker-official]
+    selector: "X-Unic-Relay-Shared-Version = 1 on health"
+    routes:
+      - POST shared-transfers
+      - POST shared-transfers/{id}/chunks/{index}/upload-url
+      - POST shared-transfers/{id}/chunks/{index}/commit
+      - POST shared-transfers/{id}/publish
+    other: "No header means use independent per-recipient transfers."
+  - id: notification-ack
+    routes: ["POST notifications/{id}/ack"]
+    providers: [worker-standalone, worker-official]
+    selector: "notification_ack=1 with a notification_id on the resulting event"
+    other: "Do not send a notification ACK without an ID. A notification ACK never consumes a transfer."
+  - id: reserved-transfers
+    routes: ["POST reserved-transfers"]
+    providers: [worker-authorized-quota]
+    selector: "Existing authority or registered-node policy"
+    other: "No reservation path assumed for standalone servers."
+  - id: relay-upload-fallback
+    routes: ["PUT transfers/{id}/chunks/{index}/upload"]
+    providers: [worker-official]
+    selector: "Trusted official route and relay_upload_fallback=true for this transfer"
+    other: "Self-hosted routes never gain official permissions from a response."
+  - id: offline-inline
+    providers: [worker-standalone, worker-official]
+    selector: "Worker may remember an idle inline-capable receiver. Go requires live subscribers."
+    other: "Verify the allowed mode and identical content, receipt and expiry."
+  - id: health-details
+    providers: [worker-standalone, worker-official]
+    selector: "runtime, storage_profiles and shared version on health"
+    other: "Absent on Go. Never infer routing or trust from runtime."
+officialRegression:
+  providers: [worker-global, worker-registered, worker-cloud-verification]
+  requireAbsent: [X-Unic-Relay-TTL]
+  client: {send_s: 600, receive_max_s: 1800}
+  checks: [legacy-bootstrap, registered-node, quota-reservation, shared-delivery, fallback-admission]

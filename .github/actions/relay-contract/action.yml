@@ -1,0 +1,37 @@
+name: Check the public Relay contract
+description: Run the same wire-level scenarios against Go Hyper and workerd
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: npm
+        cache-dependency-path: deploy/cloudflare/package-lock.json
+    - uses: astral-sh/setup-uv@v6
+    - run: npm ci --no-audit --no-fund
+      shell: bash
+      working-directory: deploy/cloudflare
+    - name: Check schema and compare both servers
+      shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+      run: |
+        args=()
+        if [[ -n "$BASE" && "$BASE" != 0000000000000000000000000000000000000000 ]]; then
+          args+=(--base "$BASE")
+        fi
+        api/relay/run.sh "${args[@]}"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: relay-contract-${{ github.run_attempt }}
+        path: |
+          .artifacts/contract/report.json
+          api/relay/openapi.yaml
+          api/relay/scenarios.yaml
+        include-hidden-files: true
+        retention-days: 14
