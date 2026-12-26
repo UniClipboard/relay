@@ -375,7 +375,9 @@ it("provisions a regional node, pins ambiguous quota paths, and drains an existi
   expect(await (await setState(2, true)).json()).toEqual({ updated: true });
   expect(await (await setState(1, false)).json()).toEqual({ updated: true });
   expect((await create(envelope())).status).toBe(503);
-  expect((await ownerCall("/transfers", "GET")).status).toBe(200);
+  const listing = await ownerCall("/transfers", "GET");
+  expect(listing.status).toBe(200);
+  expect(listing.headers.has("X-Unic-Relay-TTL")).toBe(false);
   expect((await ownerCall(`/transfers/${first.transfer_id}/ack`, "POST")).status).toBe(204);
 }, 20_000);
 

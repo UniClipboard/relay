@@ -160,6 +160,27 @@ function quotaFailure(result: ReserveQuotaResult): Response {
   return Response.json({ error: result.error ?? "quota_unavailable" }, { status: result.status ?? 503, headers });
 }
 
+function cfgInt(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function maxTtlSeconds(env: Env): number {
+  return cfgInt(env.HYPER_MAX_TTL_SEC, DEFAULT_MAX_TTL_SEC);
+}
+
+function defaultTtlSeconds(env: Env): number {
+  return Math.min(cfgInt(env.HYPER_DEFAULT_TTL_SEC, DEFAULT_TTL_SEC), maxTtlSeconds(env));
+}
+
+export function selfHostedTtlSeconds(env: Env, origin: string): number | undefined {
+  if (origin === OFFICIAL_RELAY_ORIGIN || env.RELAY_MANAGEMENT_KEY?.trim() || env.CLOUD_VERIFY_URL?.trim()) {
+    return undefined;
+  }
+  return defaultTtlSeconds(env);
+}
+
 function allowsUploadFallback(request: Request): boolean {
   return request.headers.get("X-Internal-Official-Node") === "1" || new URL(request.url).origin === OFFICIAL_RELAY_ORIGIN;
 }
@@ -503,32 +524,20 @@ export class MailboxDurableObject extends DurableObject<Env> {
     }
   }
 
-  private cfgInt(raw: string | undefined, fallback: number): number {
-    if (!raw) return fallback;
-    const n = Number.parseInt(raw, 10);
-    return Number.isFinite(n) && n > 0 ? n : fallback;
-  }
-
   private get maxTransferBytes(): number {
-    return this.cfgInt(this.env.HYPER_MAX_TRANSFER_BYTES, DEFAULT_MAX_TRANSFER_BYTES);
-  }
-
-  private get defaultTtlMs(): number {
-    const def = this.cfgInt(this.env.HYPER_DEFAULT_TTL_SEC, DEFAULT_TTL_SEC);
-    const max = this.maxTtlMs / 1000;
-    return Math.min(def, max) * 1000;
+    return cfgInt(this.env.HYPER_MAX_TRANSFER_BYTES, DEFAULT_MAX_TRANSFER_BYTES);
   }
 
   private get maxTtlMs(): number {
-    return this.cfgInt(this.env.HYPER_MAX_TTL_SEC, DEFAULT_MAX_TTL_SEC) * 1000;
+    return maxTtlSeconds(this.env) * 1000;
   }
 
   private get maxSenders(): number {
-    return this.cfgInt(this.env.HYPER_MAX_SENDERS, DEFAULT_MAX_SENDERS);
+    return cfgInt(this.env.HYPER_MAX_SENDERS, DEFAULT_MAX_SENDERS);
   }
 
   private get maxTransfers(): number {
-    return this.cfgInt(this.env.HYPER_MAX_TRANSFERS, DEFAULT_MAX_TRANSFERS);
+    return cfgInt(this.env.HYPER_MAX_TRANSFERS, DEFAULT_MAX_TRANSFERS);
   }
 
   private activeWebSockets(): WebSocket[] {
@@ -575,7 +584,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
   }
 
   private get presignTtlSec(): number {
-    return this.cfgInt(this.env.S3_PRESIGN_TTL_SEC, 300);
+    return cfgInt(this.env.S3_PRESIGN_TTL_SEC, 300);
   }
 
   private presignTtlFor(nowMs: number, expiresAtMs: number, maxPresignTtlSec?: number): number {
@@ -1140,7 +1149,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       if (!hb || hb.length !== 32) return jsonErr(400, "invalid_chunk_hash");
     }
 
-    let expiresAtMs = nowMs + this.defaultTtlMs;
+    let expiresAtMs = nowMs + defaultTtlSeconds(this.env) * 1000;
     if (env.expires_ms > 0) {
       if (nowMs >= env.expires_ms) {
         return jsonErr(400, "expired");

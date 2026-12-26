@@ -22,6 +22,7 @@ import {
   validTransferId,
   VERSION,
 } from "./crypto";
+import { selfHostedTtlSeconds } from "./mailbox-do";
 import { getNodeRegistry, handleNodeRegistration } from "./node-registration";
 import {
   type AccountProjectionEvent,
@@ -59,6 +60,7 @@ type RelayEnv = Env & AuthEnv;
 const MAX_PROJECTION_BODY_BYTES = 1024 * 1024;
 const AUTHORITY_CACHE_TTL_MS = 5_000;
 const DRAIN_CONCURRENCY = 20;
+const TTL_HEADER = "X-Unic-Relay-TTL";
 const FIXED_INLINE_MAX_BYTES = 64 * 1024;
 const FIXED_DIRECT_MAX_BYTES = SINGLE_CHUNK_THRESHOLD + GCM_TAG_SIZE;
 const DIRECT_CONTENT_TYPE = "application/vnd.unic.relay-direct-v1";
@@ -754,11 +756,10 @@ export default {
         if (request.method !== "GET" && request.method !== "HEAD") {
           return Response.json({ error: "method_not_allowed" }, { status: 405 });
         }
-        const healthHeaders = {
-          "X-Unic-Relay-Inline-Max-Bytes": String(FIXED_INLINE_MAX_BYTES),
-          "X-Unic-Relay-Direct-Max-Bytes": String(FIXED_DIRECT_MAX_BYTES),
-          [SHARED_VERSION_HEADER]: "1",
-        };
+        const healthHeaders = capabilityHeaders();
+        healthHeaders[SHARED_VERSION_HEADER] = "1";
+        const ttl = selfHostedTtlSeconds(env, url.origin);
+        if (ttl !== undefined) healthHeaders[TTL_HEADER] = String(ttl);
         if (request.method === "HEAD") {
           return new Response(null, {
             status: 200,
@@ -970,7 +971,11 @@ export default {
       if (resp.status === 503 && authorityManaged) {
         clearAuthorityCache();
       }
-      return resp;
+      const ttl = selfHostedTtlSeconds(env, url.origin);
+      if (ttl === undefined) return resp;
+      const response = new Response(resp.body, resp);
+      response.headers.set(TTL_HEADER, String(ttl));
+      return response;
     } catch {
       console.error({ message: "unhandled worker error" });
       return Response.json({ error: "internal_error" }, { status: 500 });

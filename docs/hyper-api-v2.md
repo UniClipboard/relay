@@ -22,7 +22,7 @@ Unchanged from Hybrid Relay Contract 0035 (`vectors/hybrid-relay-v1.json`):
 
 ## Self-hosted retention
 
-Go Hyper includes `X-Unic-Relay-TTL` on `GET` and `HEAD /healthz` and on `/v1/relay/mailboxes/*` responses. The value is the smaller of the effective default and maximum lifetimes in whole seconds. The sender signs the expiry. The server still enforces its maximum and deletes transfers on consumption or expiry. This header does not extend presigned URL lifetimes.
+Go Hyper and standalone Cloudflare Workers include `X-Unic-Relay-TTL` on `GET` and `HEAD /healthz` and on `/v1/relay/mailboxes/*` responses. The value is the smaller of the effective default and maximum lifetimes in whole seconds. Standalone Workers read `HYPER_DEFAULT_TTL_SEC` and `HYPER_MAX_TTL_SEC` (600 and 1800 by default). The official origin, managed nodes and Workers using Cloud verification omit this header. The sender signs the expiry. The server still enforces its maximum and deletes transfers on consumption or expiry. This header does not extend presigned URL lifetimes.
 
 ## Endpoints
 
