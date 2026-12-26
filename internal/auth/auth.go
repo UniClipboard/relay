@@ -19,6 +19,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // Service identifies which relay microservice is requesting an admission check.
@@ -49,6 +50,8 @@ type Request struct {
 	PubKey    string
 	Subject   string
 	ClientIP  string
+	// ObserveVerify receives only cache status, service failure and duration.
+	ObserveVerify func(hit, failed bool, elapsed time.Duration)
 }
 
 // Decision represents an admission check result.

@@ -246,10 +246,20 @@ func (c *CloudAuthorizer) AuthorizeAccessKey(ctx context.Context, req Request) D
 
 	now := c.now()
 	if dec, ok := c.lookupCache(keyHash, now); ok {
+		if req.ObserveVerify != nil {
+			req.ObserveVerify(true, false, 0)
+		}
 		return dec
 	}
 
+	var start time.Time
+	if req.ObserveVerify != nil {
+		start = time.Now()
+	}
 	dec, cacheTTL := c.verifyRemote(ctx, keyHash)
+	if req.ObserveVerify != nil {
+		req.ObserveVerify(false, dec.StatusCode >= 500, time.Since(start))
+	}
 	if cacheTTL > 0 {
 		c.storeCache(keyHash, dec, c.now().Add(cacheTTL))
 	}
