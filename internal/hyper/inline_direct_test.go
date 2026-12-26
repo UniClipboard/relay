@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1061,4 +1062,109 @@ func TestDirectUploadValidationBudgetsAndS3FailureModes(t *testing.T) {
 		t.Fatalf("expected direct upload to succeed after budget released, got err=%v resp=%v", err, respAfter)
 	}
 	_ = respAfter.Body.Close()
+}
+
+// Exercise real HTTP, WS, owner authentication, duplicate ACK and TLS ingestion.
+func TestTelemetryInlineEndToEnd(t *testing.T) {
+	capture := make(chan []byte, 8)
+	collector := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/batch/" {
+			t.Error("unexpected ingestion request")
+		}
+		body, _ := io.ReadAll(r.Body)
+		capture <- body
+		w.WriteHeader(429)
+	}))
+	defer collector.Close()
+	t.Setenv("POSTHOG_HOST", collector.URL)
+	t.Setenv("RELAY_NODE_ID", "relay-go-example")
+	t.Setenv("RELAY_REGION", "")
+	t.Setenv("POSTHOG_FLUSH_INTERVAL_SEC", "60")
+	t.Setenv("POSTHOG_API_KEY", "")
+	if TelemetryFromEnv("") != nil {
+		t.Fatal("unexpected reporter")
+	}
+	t.Setenv("POSTHOG_API_KEY", "phc_fixture")
+	doc := loadVectorDoc(t)
+	origin := doc.RelayOrigin
+	mailboxID := doc.Keys.Recipient.MailboxID
+	recipient := signerFromSeedHex(t, doc.Keys.Recipient.Seed)
+	now := time.Unix(doc.Transfer.CreatedMs/1000+1, 0)
+	metrics := newTelemetry(origin, collector.Client().Transport)
+	if metrics == nil {
+		t.Fatal("missing reporter")
+	}
+	srv, err := New(Config{Origin: origin, Telemetry: metrics, ObjectStore: newMockS3(t).store, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	tok := registerSender(t, ts.Client(), ts.URL, origin, mailboxID, recipient, now, "nonce-telemetry-sender")
+	path := "/v1/relay/mailboxes/" + mailboxID
+	conn, _ := dialWS(t, ts, path+"/events?inline=1", origin, recipient, now, "nonce-telemetry-ws")
+	defer conn.CloseNow()
+	ct := bytes.Repeat([]byte("a"), 128)
+	env := makeSingleChunkEnvelope(doc.Transfer.Envelope, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ct)
+	frame, _ := relaycrypto.EncodeSingleFrame(env, ct)
+	req, _ := http.NewRequest("POST", ts.URL+path+"/transfers", bytes.NewReader(frame))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", InlineContentType)
+	resp, err := ts.Client().Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatal("inline upload failed")
+	}
+	resp.Body.Close()
+	_ = readNextWSEvent(t, conn)
+	for _, nonce := range []string{"nonce-telemetry-ack-1", "nonce-telemetry-ack-2"} {
+		req, _ = http.NewRequest("POST", ts.URL+path+"/transfers/"+env.TransferID+"/ack", nil)
+		applyOwnerHeaders(t, req, recipient, origin, nil, now, nonce)
+		resp, err = ts.Client().Do(req)
+		if err != nil || resp.StatusCode != 204 {
+			t.Fatal("ACK failed")
+		}
+		resp.Body.Close()
+	}
+	metrics.Close()
+	var events []properties
+	var ack, requests float64
+	for len(capture) > 0 {
+		raw := <-capture
+		for _, s := range []string{mailboxID, tok, env.TransferID, "ciphertext", "signed_url"} {
+			if bytes.Contains(raw, []byte(s)) {
+				t.Fatal("unexpected private property")
+			}
+		}
+		var batch struct{ Batch []properties }
+		if json.Unmarshal(raw, &batch) != nil {
+			t.Fatal("invalid batch")
+		}
+		events = append(events, batch.Batch...)
+	}
+	for _, event := range events {
+		p := event["properties"].(map[string]any)
+		if p["$geoip_disable"] != true || p["$process_person_profile"] != false {
+			t.Fatal("missing privacy flags")
+		}
+		if n, ok := p["req_total"].(float64); ok {
+			requests += n
+		}
+		if n, ok := p["acked_count"].(float64); ok {
+			ack += n
+			if p["delivery_mode"] != "live_online" || p["upload_mode"] != "inline" || len(p["e2e_ms_buckets"].([]any)) != 15 {
+				t.Fatal("invalid transfer metrics")
+			}
+		}
+	}
+	if ack != 1 || requests != 5 {
+		t.Fatalf("ACKs %v, requests %v", ack, requests)
+	}
+	artifact, _ := json.MarshalIndent(events, "", "  ")
+	t.Logf("captured events: %s", artifact)
+	if path := os.Getenv("TELEMETRY_E2E_ARTIFACT"); path != "" {
+		if err := os.WriteFile(path, artifact, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
