@@ -26,22 +26,29 @@ Go Hyper and standalone Cloudflare Workers include `X-Unic-Relay-TTL` on `GET` a
 
 ## Endpoints
 
-| Method & Path | Auth | Description |
-|---|---|---|
-| `GET /healthz` | None | Returns `{"status":"ok","service":"hyper-relay","storage":"s3-direct"}` |
-| `POST /v1/relay/mailboxes/{mailbox_id}/reserved-transfers` | `Bearer <token>` and an account `X-Unic-Relay-Key` | Create a [single-chunk transfer with releasable quota](#releasable-quota-cloudflare-worker). |
-| `PUT /v1/relay/mailboxes/{mailbox_id}/senders/{token_hash}` | Owner Auth | Register/update sender delivery token hash and optional `max_bytes` (`204`) |
-| `DELETE /v1/relay/mailboxes/{mailbox_id}/senders/{token_hash}` | Owner Auth | Revoke sender delivery token hash (`204`) |
-| `POST /v1/relay/mailboxes/{mailbox_id}/transfers` | `Bearer <token>` | Create transfer (unified for 1-chunk and multi-chunk transfers). Accepts `Envelope` JSON (`upload_mode: "presigned"`, inline `upload_urls` for up to 16 chunks), `application/vnd.unic.relay-inline-v1` (`EncodeSingleFrame`: `u32_be(len(env_json)) || env_json || ct0` for single-chunk `<= 64 KiB` ciphertext), or `application/vnd.unic.relay-direct-v1` (`EncodeSingleFrame` for single-chunk `<= 2 MiB + 16 B` ciphertext). [Inline frames](#online-short-text-e2ee-inline-path) can return `inline`, negotiated `direct` (Worker only) or `presigned`. For direct frames, the relay uploads `ct0` directly to object storage, commits chunk `0`, emits `transfer_announced` + `chunk_ready`, and returns `upload_mode: "direct"` (downgrading in the same RTT to `upload_mode: "presigned"` on transient storage errors). |
-| `POST /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}/upload-url` | `Bearer <token>` | Issue or refresh a short-lived SigV4 presigned `PUT` URL for chunk `index`. Returns `{method: "PUT", url, expires_at_ms}` (`409` on inline transfers). |
-| `POST /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}/commit` | `Bearer <token>` | Confirm upload of chunk `index`. Server verifies existence and byte size via S3 `HeadObject` (rejecting and deleting oversized chunks with `413`), sets bit `index`, emits SSE `chunk_ready`, and returns `204` (`409` on inline transfers). The Worker snapshots the committed object and returns `204` for a repeated commit of the same object version. |
-| `GET /v1/relay/mailboxes/{mailbox_id}/events` | Owner Auth | SSE stream (`Last-Event-ID` replay + `: keepalive` heartbeats) delivering `transfer_announced` and `chunk_ready`. Optional `?inline=1` signals receiver support for transient `inline_chunk_b64` on live `transfer_announced` frames and returns a per-connection 128-bit hex ID in response header `X-Unic-Relay-Subscription-ID`. |
-| `DELETE /v1/relay/mailboxes/{mailbox_id}/events` | Owner Auth (covers path + JSON body) | Gracefully unsubscribe a single inline SSE connection by JSON body `{"subscription_id":"<id>"}`. Closes only the matching active stream in that mailbox and clears its timer (`204` idempotent for unknown/already-closed IDs; `400` invalid body/ID; `401`/`403` unauthorized). |
-| `POST /v1/relay/mailboxes/{mailbox_id}/notifications/{notification_id}/ack` | Owner Auth | Acknowledge an availability notification with an empty body (`204`, including duplicate and unknown IDs). Cloudflare Worker only. |
-| `GET /v1/relay/mailboxes/{mailbox_id}/transfers` | Owner Auth | List active non-expired transfers with `envelope` and `available_bitmap` (metadata only; does not inline ciphertext). |
-| `GET /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}` | Owner Auth | Issue a short-lived SigV4 presigned `GET` URL (`{method: "GET", url, expires_at_ms, size}`), or for an inline transfer chunk `0` when `Accept: application/octet-stream` is explicitly requested, return `200 application/octet-stream` (`Cache-Control: no-store`) directly from `inline_chunks` (`406 not_acceptable` if `application/octet-stream` is omitted). |
-| `POST /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/ack` | Owner Auth | Mark transfer consumed and immediately clean up chunk objects in S3/COS/R2 (`204`); pure-inline transfers delete `inline_chunks` with zero S3 `DeleteObject` calls. |
-| `DELETE /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}` | Owner Auth or `Bearer <token>` | Cancel/abort transfer and immediately clean up chunk objects (`204`); pure-inline transfers delete `inline_chunks` with zero S3 `DeleteObject` calls. |
+The [OpenAPI contract](../api/relay/openapi.yaml) defines the shared HTTP operations and event schemas. Instance admission applies separately. See the [scenario catalog](../api/relay/scenarios.yaml) for conditional routes.
+
+<!-- relay-api:start -->
+| Method & path | Operation | Authentication | Success |
+|---|---|---|---|
+| `GET /healthz` | `getHealth` | None | 200 |
+| `HEAD /healthz` | `headHealth` | None | 200 |
+| `PUT /v1/relay/mailboxes/{mailbox_id}/senders/{token_hash}` | `registerSender` | Owner | 204 |
+| `DELETE /v1/relay/mailboxes/{mailbox_id}/senders/{token_hash}` | `revokeSender` | Owner | 204 |
+| `GET /v1/relay/mailboxes/{mailbox_id}/events` | `subscribe` | Owner | 101 |
+| `DELETE /v1/relay/mailboxes/{mailbox_id}/events` | `unsubscribe` | Owner | 204 |
+| `POST /v1/relay/mailboxes/{mailbox_id}/transfers` | `createTransfer` | Bearer | 200 |
+| `GET /v1/relay/mailboxes/{mailbox_id}/transfers` | `listTransfers` | Owner | 200 |
+| `POST /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}/upload-url` | `refreshUpload` | Bearer | 200 |
+| `POST /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}/commit` | `commitChunk` | Bearer | 204 |
+| `GET /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/chunks/{index}` | `downloadChunk` | Owner | 200 |
+| `POST /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}/ack` | `ackTransfer` | Owner | 204 |
+| `DELETE /v1/relay/mailboxes/{mailbox_id}/transfers/{transfer_id}` | `deleteTransfer` | Owner or Bearer | 204 |
+<!-- relay-api:end -->
+
+Registration accepts an optional `max_bytes` limit. Normal creation accepts an envelope and returns up to 16 initial upload grants. [Direct](#single-rtt-direct-upload-path) and [inline](#online-short-text-e2ee-inline-path) creation use a framed envelope and one ciphertext chunk. Confirm each presigned upload with a commit. The server checks object length before marking that chunk available. Inline transfers reject upload and commit requests with 409. List responses contain metadata and the available bitmap. Download responses contain a short-lived grant or inline bytes when requested with `Accept: application/octet-stream`. Consumption ACK and cancellation remove the transfer.
+
+Both providers accept WebSocket event subscriptions. Only Go also accepts SSE. With `?inline=1` use the returned subscription ID in the signed unsubscribe body. Notification ACK and quota reservations are Worker extensions described below.
 
 ## Releasable Quota (Cloudflare Worker)
 

@@ -105,6 +105,11 @@ Tencent Cloud serverless platforms (**EdgeOne Pages Functions**, **SCF**, **Clou
 
 ## Verification
 
+The [public Relay contract](api/relay/README.md) covers Go Hyper and standalone
+Cloudflare Workers. Run `api/relay/run.sh` after installing the Worker dependencies.
+The `relay-contract` check validates both servers against the same OpenAPI
+schemas and compares live HTTP and WebSocket behavior.
+
 ```sh
 # Go tests with race detector (includes vectors/hybrid-relay-v1.json & mock S3 round-trip)
 go test -race ./...

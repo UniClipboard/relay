@@ -63,7 +63,7 @@ function validGrant(method, url, headers, access, secret) {
   return signedRequest(method, url, headers, secret, timestamp, signed, signature, query, "UNSIGNED-PAYLOAD");
 }
 
-export function storageFixture(access, secret) {
+export function storageFixture(access, secret, backend = backendOrigin) {
   const objects = new Map();
   const requests = { client_put: 0, client_get: 0, backend_head: 0, backend_copy: 0, backend_put: 0, backend_delete: 0 };
   const put = { armed: false, waiting: false, started: 0, completed: 0, discarded: 0 };
@@ -130,7 +130,7 @@ export function storageFixture(access, secret) {
     },
     async workerRequest(request) {
       const url = new URL(request.url);
-      if (url.origin !== backendOrigin || !pathOK(url.pathname) || !validBackend(request, url, access, secret)) {
+      if (url.origin !== backend || !pathOK(url.pathname) || !validBackend(request, url, access, secret)) {
         return new Response(null, { status: 403 });
       }
       const object = objects.get(url.pathname);

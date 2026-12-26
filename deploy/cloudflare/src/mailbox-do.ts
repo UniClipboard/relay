@@ -3307,6 +3307,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     }
 
     const headers: Record<string, string> = {
+      "Cache-Control": "no-store",
       [INLINE_CAP_HEADER]: String(MAX_INLINE_CIPHERTEXT_BYTES),
       [DIRECT_CAP_HEADER]: String(MAX_DIRECT_CIPHERTEXT_BYTES),
     };
