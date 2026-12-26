@@ -41,7 +41,15 @@ Edit top-level `vars` in `wrangler.jsonc` (or set them in the Cloudflare Dashboa
 }
 ```
 
-> **Bucket Lifecycle Fallback (Recommended):** Configure a 1-day auto-expiration lifecycle rule on prefix `mailboxes/` in your COS / R2 / S3 bucket so orphaned chunks from interrupted uploads are always purged in addition to immediate ACK/DELETE and Durable Object `alarm()` cleanup.
+> **Bucket lifecycle** — Set an expiration rule for `mailboxes/` longer than transfer retention to clean up interrupted uploads. Use one day for the default ten minutes, or two days for 24-hour retention.
+
+### Self-hosted retention
+
+Upgrade all devices before setting retention above 30 minutes. Older receivers reject longer envelopes. Older senders continue to sign ten minutes.
+
+Set `HYPER_DEFAULT_TTL_SEC` and `HYPER_MAX_TTL_SEC` under top-level `vars` in `wrangler.jsonc` or in the Worker dashboard. Both values use whole seconds and default to `600` and `1800` respectively. For one day, set both to `"86400"` and deploy the Worker. Keep `S3_PRESIGN_TTL_SEC` separate. It controls temporary URLs.
+
+Check `curl --fail --head https://relay.example.com/healthz` against your deployment. The smaller duration appears as `X-Unic-Relay-TTL: 86400` on health and mailbox responses, including WebSocket upgrades. This applies to standalone Workers with or without a shared access key. The official origin, managed nodes and Cloud verification deployments omit the header.
 
 ### 2. Set Secrets & Deploy (Self-Hosted)
 

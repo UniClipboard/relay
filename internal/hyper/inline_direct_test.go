@@ -217,6 +217,8 @@ func TestCapabilityHeaders(t *testing.T) {
 	s3 := newMockS3(t)
 	srv, err := New(Config{
 		Origin:      origin,
+		DefaultTTL:  48 * time.Hour,
+		MaxTTL:      24 * time.Hour,
 		ObjectStore: s3.store,
 		Now:         func() time.Time { return now },
 	})
@@ -236,6 +238,9 @@ func TestCapabilityHeaders(t *testing.T) {
 		}
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+		if got := resp.Header.Get("X-Unic-Relay-TTL"); got != "86400" {
+			t.Fatalf("resp TTL = %q, want 86400", got)
+		}
 		if resp.Header.Get(InlineCapHeader) != "65536" || resp.Header.Get(DirectCapHeader) != "2097168" {
 			t.Fatalf("/healthz %s missing capability headers: inline=%q direct=%q",
 				method, resp.Header.Get(InlineCapHeader), resp.Header.Get(DirectCapHeader))
@@ -253,6 +258,9 @@ func TestCapabilityHeaders(t *testing.T) {
 		t.Fatalf("list transfers failed: err=%v", err)
 	}
 	_ = listResp.Body.Close()
+	if got := listResp.Header.Get("X-Unic-Relay-TTL"); got != "86400" {
+		t.Fatalf("listResp TTL = %q, want 86400", got)
+	}
 	if listResp.Header.Get(InlineCapHeader) != "65536" || listResp.Header.Get(DirectCapHeader) != "2097168" {
 		t.Fatalf("transfers missing capability headers: inline=%q direct=%q",
 			listResp.Header.Get(InlineCapHeader), listResp.Header.Get(DirectCapHeader))
@@ -261,6 +269,9 @@ func TestCapabilityHeaders(t *testing.T) {
 	// SSE ?inline=1
 	sseResp, _ := openSSE(t, ts, "/v1/relay/mailboxes/"+mailboxID+"/events?inline=1", origin, recipient, now, "nonce-cap-sse", "")
 	defer sseResp.Body.Close()
+	if got := sseResp.Header.Get("X-Unic-Relay-TTL"); got != "86400" {
+		t.Fatalf("sseResp TTL = %q, want 86400", got)
+	}
 	if sseResp.Header.Get(InlineCapHeader) != "65536" || sseResp.Header.Get(DirectCapHeader) != "2097168" {
 		t.Fatalf("SSE missing capability headers")
 	}
@@ -274,6 +285,9 @@ func TestCapabilityHeaders(t *testing.T) {
 	// WebSocket ?inline=1
 	wsConn, wsResp := dialWS(t, ts, "/v1/relay/mailboxes/"+mailboxID+"/events?inline=1", origin, recipient, now, "nonce-cap-ws")
 	defer wsConn.CloseNow()
+	if got := wsResp.Header.Get("X-Unic-Relay-TTL"); got != "86400" {
+		t.Fatalf("WebSocket TTL = %q, want 86400", got)
+	}
 	if wsResp.Header.Get(InlineCapHeader) != "65536" || wsResp.Header.Get(DirectCapHeader) != "2097168" {
 		t.Fatalf("WS missing capability headers: inline=%q direct=%q",
 			wsResp.Header.Get(InlineCapHeader), wsResp.Header.Get(DirectCapHeader))

@@ -367,7 +367,8 @@ func clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-func setCapabilityHeaders(w http.ResponseWriter) {
+func (s *Server) setCapabilityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Unic-Relay-TTL", strconv.FormatInt(int64(s.cfg.DefaultTTL/time.Second), 10))
 	w.Header().Set(InlineCapHeader, strconv.Itoa(MaxInlineCiphertextBytes))
 	w.Header().Set(DirectCapHeader, strconv.Itoa(MaxDirectCiphertextBytes))
 }
@@ -385,7 +386,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if r.URL.Path == "/healthz" {
-		setCapabilityHeaders(w)
+		s.setCapabilityHeaders(w)
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
 			return
@@ -405,7 +406,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	const prefix = "/v1/relay/mailboxes/"
 	if strings.HasPrefix(r.URL.Path, prefix) {
-		setCapabilityHeaders(w)
+		s.setCapabilityHeaders(w)
 	}
 
 	var authMaxBytes int64

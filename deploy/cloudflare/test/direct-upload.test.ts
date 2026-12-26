@@ -211,9 +211,46 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
     return { owner, mbPath, deliveryToken, call, ownerCall, stub };
   }
 
+  it("advertises the effective lifetime only on self-hosted Worker responses", async () => {
+    const ttl = "X-Unic-Relay-TTL";
+    const configured = Object.assign({}, env, {
+      HYPER_DEFAULT_TTL_SEC: "3456000",
+      HYPER_MAX_TTL_SEC: "2592000",
+      RELAY_ACCESS_KEY: "instance-test",
+    });
+    for (const method of ["GET", "HEAD"]) {
+      const health = await worker.fetch(new Request(`${ORIGIN}/healthz`, { method }), configured);
+      expect(health.headers.get(ttl)).toBe("2592000");
+    }
+    const fx = await setupMailbox(configured, ORIGIN, configured.RELAY_ACCESS_KEY);
+    const list = await fx.ownerCall("GET", `${fx.mbPath}/transfers`);
+    expect(list.status).toBe(200);
+    expect(list.headers.get(ttl)).toBe("2592000");
+    const events = await fx.ownerCall("GET", `${fx.mbPath}/events`, { Upgrade: "websocket" });
+    const ws = acceptTestWebSocket(events);
+    try {
+      expect(events.headers.get(ttl)).toBe("2592000");
+    } finally {
+      ws.close();
+    }
+    const official = await setupMailbox(env, OFFICIAL_ORIGIN);
+    const officialList = await official.ownerCall("GET", `${official.mbPath}/transfers`);
+    expect(officialList.status).toBe(200);
+    expect(officialList.headers.has(ttl)).toBe(false);
+    for (const health of [
+      await worker.fetch(new Request(`${OFFICIAL_ORIGIN}/healthz`), env),
+      await worker.fetch(new Request(`${ORIGIN}/healthz`), { ...env, RELAY_MANAGEMENT_KEY: "managed" }),
+      await worker.fetch(new Request(`${ORIGIN}/healthz`), { ...env, CLOUD_VERIFY_URL: "https://cloud.example/verify" }),
+    ]) {
+      expect(health.status).toBe(200);
+      expect(health.headers.has(ttl)).toBe(false);
+    }
+  });
+
   it("uploads and commits a 1 MiB transfer in 1 RTT with 1 PUT, 0 HEAD, 0 COPY, and pushes a live download grant", async () => {
     const health = await worker.fetch(new Request(`${ORIGIN}/healthz`), env);
     expect(health.status).toBe(200);
+    expect(health.headers.get("X-Unic-Relay-TTL")).toBe("600");
     expect(health.headers.get(DIRECT_CAP_HEADER)).toBe(String(MAX_DIRECT_BYTES));
 
     const headHealth = await worker.fetch(new Request(`${ORIGIN}/healthz`, { method: "HEAD" }), env);
@@ -245,6 +282,7 @@ describe("Cloudflare Worker Single-RTT Direct Upload & Commit Optimizations", ()
         body: encodeSingleFrame(envelope, payload),
       });
       expect(createRes.status).toBe(200);
+      expect(createRes.headers.get("X-Unic-Relay-TTL")).toBe("600");
       const created = await createRes.json<{
         transfer_id: string;
         upload_mode: string;
