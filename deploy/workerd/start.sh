@@ -33,5 +33,11 @@ if ! getent ahosts "$host" | awk '
   exit 1
 fi
 
+export POSTHOG_API_KEY="${POSTHOG_API_KEY:-}"
+export POSTHOG_HOST="${POSTHOG_HOST:-}"
+export POSTHOG_FLUSH_INTERVAL_SEC="${POSTHOG_FLUSH_INTERVAL_SEC:-}"
+export RELAY_NODE_ID="${RELAY_NODE_ID:-}"
+export RELAY_REGION="${RELAY_REGION:-}"
+
 exec /usr/local/bin/workerd serve --experimental \
   --external-addr "cos=$host:443" /app/relay.capnp

@@ -20,6 +20,13 @@ const config :Workerd.Config = (
         (className = "NodeRegistrationDurableObject", uniqueKey = "unic-relay-sha-v1-node-registration", enableSql = true)
       ],
       bindings = [
+        (name = "RELAY_RUNTIME", text = "workerd"),
+        (name = "POSTHOG_API_KEY", fromEnvironment = "POSTHOG_API_KEY"),
+        (name = "POSTHOG_HOST", fromEnvironment = "POSTHOG_HOST"),
+        (name = "POSTHOG_FLUSH_INTERVAL_SEC", fromEnvironment = "POSTHOG_FLUSH_INTERVAL_SEC"),
+        (name = "RELAY_NODE_ID", fromEnvironment = "RELAY_NODE_ID"),
+        (name = "RELAY_REGION", fromEnvironment = "RELAY_REGION"),
+
         (name = "MAILBOX_DO", durableObjectNamespace = "MailboxDurableObject"),
         (name = "LEASE_ACCOUNT_DO", durableObjectNamespace = "LeaseAccountDurableObject"),
         (name = "NODE_REGISTRATION_DO", durableObjectNamespace = "NodeRegistrationDurableObject"),

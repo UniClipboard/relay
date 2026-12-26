@@ -194,6 +194,11 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, sub *eventSub
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
+	clean := false
+	if s.cfg.Telemetry != nil {
+		closed := s.cfg.Telemetry.connection(false)
+		defer func() { closed(clean) }()
+	}
 	_, _ = io.WriteString(w, ": connected\n\n")
 	flusher.Flush()
 
@@ -221,6 +226,7 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, sub *eventSub
 		case <-r.Context().Done():
 			return
 		case <-sub.done:
+			clean = true
 			return
 		case ev := <-sub.ch:
 			if !writeEvent(ev) {
@@ -250,11 +256,23 @@ func (s *Server) streamWebSocket(w http.ResponseWriter, r *http.Request, sub *ev
 
 	// An upgraded connection has its own lifetime after HTTP hijacking.
 	ctx, cancel := context.WithCancel(context.Background())
+	readerClean := false
+	if s.cfg.Telemetry != nil {
+		closed := s.cfg.Telemetry.connection(true)
+		defer func() {
+			select {
+			case <-sub.done:
+				closed(true)
+			default:
+				closed(readerClean)
+			}
+		}()
+	}
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
 		defer cancel()
-		readWebSocketHeartbeat(ctx, conn)
+		readerClean = readWebSocketHeartbeat(ctx, conn)
 	}()
 	defer func() {
 		cancel()
@@ -303,18 +321,18 @@ func (s *Server) streamWebSocket(w http.ResponseWriter, r *http.Request, sub *ev
 	}
 }
 
-func readWebSocketHeartbeat(ctx context.Context, conn *websocket.Conn) {
+func readWebSocketHeartbeat(ctx context.Context, conn *websocket.Conn) bool {
 	for {
 		kind, data, err := conn.Read(ctx)
 		if err != nil {
-			return
+			return websocket.CloseStatus(err) == websocket.StatusNormalClosure || websocket.CloseStatus(err) == websocket.StatusGoingAway
 		}
 		if kind == websocket.MessageText && string(data) == "ping" {
 			writeCtx, cancelWrite := context.WithTimeout(ctx, eventWriteTimeout)
 			err := conn.Write(writeCtx, websocket.MessageText, []byte("pong"))
 			cancelWrite()
 			if err != nil {
-				return
+				return websocket.CloseStatus(err) == websocket.StatusNormalClosure || websocket.CloseStatus(err) == websocket.StatusGoingAway
 			}
 		}
 	}

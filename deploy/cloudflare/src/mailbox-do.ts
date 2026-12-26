@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { MailboxMetrics, telemetry, type Identity } from "./telemetry";
 import { readLimited } from "./body";
 import { DurableObject } from "cloudflare:workers";
 import { isPubKeyAllowed, parseAllowedPubKeys, RESERVATION_CANCEL_HEADER, reserveCloudTransfer } from "./auth";
@@ -108,6 +109,7 @@ interface RelayEvent {
 }
 
 type TransferRow = {
+  telemetry_json?: string | null;
   transfer_id: string;
   sender_hash: string;
   envelope_json: string;
@@ -137,6 +139,7 @@ type FallbackCleanupRow = { object_key: string; storage_profile: string; deadlin
 type DownloadGrant = PresignedURL & { size: number };
 
 type ReservedTransfer = {
+  telemetry_json?: string | null;
   transfer_id: string;
   reservation_id: string;
   subject: string;
@@ -214,12 +217,14 @@ type PendingNotification = {
 };
 
 interface WsAttachment {
+  metrics?: { identity: Identity; opened: number };
   subId?: string;
   inline: boolean;
   notifications: boolean;
 }
 
 export class MailboxDurableObject extends DurableObject<Env> {
+  private readonly metrics = new MailboxMetrics(this.env, this.ctx);
   // Serialize fallback and commit per chunk. Track storage mutations for cleanup.
   private readonly chunkOperations = new Map<string, Map<number, Promise<void> | null>>();
   private readonly deletingTransfers = new Set<string>();
@@ -368,6 +373,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
       );
     }
 
+    if (!cols.some(c => c.name === "telemetry_json")) {
+      this.ctx.storage.sql.exec("ALTER TABLE transfers_v2 ADD COLUMN telemetry_json TEXT");
+    }
     const resCols = this.ctx.storage.sql
       .exec<{ name: string }>("PRAGMA table_info(transfer_reservations)")
       .toArray();
@@ -390,6 +398,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
       this.ctx.storage.sql.exec("ALTER TABLE transfer_reservations ADD COLUMN official INTEGER NOT NULL DEFAULT 0");
     }
     const reservedCols = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(reserved_transfers)").toArray();
+    if (!reservedCols.some(c => c.name === "telemetry_json")) {
+      this.ctx.storage.sql.exec("ALTER TABLE reserved_transfers ADD COLUMN telemetry_json TEXT");
+    }
     if (!reservedCols.some((c) => c.name === "official")) {
       this.ctx.storage.sql.exec("ALTER TABLE reserved_transfers ADD COLUMN official INTEGER NOT NULL DEFAULT 0");
     }
@@ -402,19 +413,32 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const cfg = loadS3ConfigForProfile(this.env, profile);
     if (!cfg) return null;
     const r2 = profile === "global" && hasS3Profile(this.env, "global") ? this.env.R2_BUCKET : undefined;
-    return new S3Client(cfg, r2);
+    return new S3Client(cfg, r2, this.metrics.reporter);
   }
 
   private async deleteStoredTransfer(
     mailboxId: string | null,
     transfer: TransferRow,
-    reserved = this.getReservedTransfer(transfer.transfer_id)
+    reserved = this.getReservedTransfer(transfer.transfer_id),
+    outcome = "cancelled_owner_count"
   ): Promise<boolean> {
     const id = transfer.transfer_id;
+    const finish = () => {
+      if (!transfer.telemetry_json) return;
+      if (outcome === "expiry") {
+        const bits = decodeBitmap(transfer.available_b64, transfer.total_chunks);
+        let complete = Boolean(bits);
+        for (let i=0; bits && i<transfer.total_chunks; i++) if (!hasBit(bits,i)) {complete=false;break;}
+        outcome = complete ? "expired_unconsumed_count" : "expired_incomplete_count";
+      }
+      const fallback = Object.values(readChunkSizes(transfer)).some(chunk =>
+        typeof chunk !== "number" && "fallback" in chunk && chunk.fallback);
+      this.metrics.finish(id,transfer.telemetry_json,transfer.total_ciphertext_bytes,outcome,fallback);
+    };
     const receipt = this.getSharedReceipt(id);
     if (receipt) {
       // Keep the receipt tombstone through expiry to make publish replay harmless.
-      this.ctx.storage.sql.exec("DELETE FROM transfers_v2 WHERE transfer_id = ?", id);
+      if (this.ctx.storage.sql.exec("DELETE FROM transfers_v2 WHERE transfer_id = ?", id).rowsWritten) finish();
       if (mailboxId) {
         this.ctx.waitUntil(this.mailboxStub(receipt.scope)
           .releaseSharedReceipt(id, mailboxId, receipt.manifest_hash).catch(() => undefined));
@@ -431,9 +455,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
       const reservedUploadKey = reserved?.upload_key;
       const nowMs = Date.now();
       const storedKeys = reserved ? this.storedObjectKeys(transfer) : [];
-      this.ctx.storage.transactionSync(() => {
+      const removed = this.ctx.storage.transactionSync(() => {
         this.ctx.storage.sql.exec("DELETE FROM inline_chunks WHERE transfer_id = ?", id);
-        this.ctx.storage.sql.exec("DELETE FROM transfers_v2 WHERE transfer_id = ?", id);
+        const { rowsWritten } = this.ctx.storage.sql.exec("DELETE FROM transfers_v2 WHERE transfer_id = ?", id);
         // Retain the idempotency record until expires_at_ms so delayed create retries after ACK/DELETE cannot re-debit.
         this.ctx.storage.sql.exec(
           "UPDATE transfer_reservations SET status = 'released' WHERE transfer_id = ? AND status = 'committed'",
@@ -460,7 +484,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
             this.queueObjectCleanup(reservedUploadKey, profile, cleanupAt, cleanupAt);
           }
         }
+        return rowsWritten > 0;
       });
+      if (!shared && removed) finish();
       const finishing = reserved ? this.flushReservedQuota(id) : Promise.resolve(true);
       if (reserved || shared) await this.scheduleNextAlarm();
       // Removing the operation map prevents new mutations by in-flight handlers.
@@ -686,7 +712,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       return Promise.resolve();
     }
     const cleanup = Promise.all([
-      ...expiredTransfers.map((tr) => this.deleteStoredTransfer(mbId, tr)),
+      ...expiredTransfers.map((tr) => this.deleteStoredTransfer(mbId, tr, undefined, "expiry")),
       ...expiredIntents.map((r) => this.cancelReservedIntent(r, nowMs)),
     ]).then(() => this.sweepExpiredSharedState(nowMs));
     this.ctx.waitUntil(cleanup);
@@ -772,19 +798,21 @@ export class MailboxDurableObject extends DurableObject<Env> {
     ).toArray()[0];
   }
 
-  private terminateReservedTransfer(reserved: ReservedTransfer, nowMs: number): void {
+  private terminateReservedTransfer(reserved: ReservedTransfer, nowMs: number): boolean {
     // A commit and a terminal operation decide in the same mailbox SQLite database.
-    this.ctx.storage.sql.exec(
+    return this.ctx.storage.sql.exec(
       `UPDATE reserved_transfers SET terminal = 1,
          next_attempt_ms = CASE WHEN committed_bytes IS NULL THEN ? ELSE next_attempt_ms END,
          committed_bytes = COALESCE(committed_bytes, 0)
        WHERE transfer_id = ? AND terminal = 0`,
       nowMs, reserved.transfer_id
-    );
+    ).rowsWritten > 0;
   }
 
   private async cancelReservedIntent(reserved: ReservedTransfer, nowMs: number): Promise<boolean> {
-    this.terminateReservedTransfer(reserved, nowMs);
+    const changed = this.terminateReservedTransfer(reserved, nowMs);
+    if (changed) this.metrics.finish(reserved.transfer_id,reserved.telemetry_json,reserved.bytes,
+      nowMs >= reserved.expires_at_ms ? "expired_incomplete_count" : "cancelled_reserved_count");
     return this.flushReservedQuota(reserved.transfer_id);
   }
 
@@ -832,11 +860,12 @@ export class MailboxDurableObject extends DurableObject<Env> {
     return current;
   }
 
-  private saveChunkState(transferId: string, availableB64: string, sizes: ChunkSizes): void {
+  private saveChunkState(transferId: string, availableB64: string, sizes: ChunkSizes, timing?: string | null): void {
     this.ctx.storage.sql.exec(
-      "UPDATE transfers_v2 SET available_b64 = ?, chunk_sizes_json = ? WHERE transfer_id = ?",
+      "UPDATE transfers_v2 SET available_b64 = ?, chunk_sizes_json = ?, telemetry_json = COALESCE(?,telemetry_json) WHERE transfer_id = ?",
       availableB64,
       JSON.stringify(sizes),
+      timing ?? null,
       transferId
     );
   }
@@ -903,6 +932,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
           pending.notification_id
         );
         const frame = wsFrame(this.notificationEvent(pending));
+        this.metrics.observe(pending.transfer_id,"reoffer");
         for (const ws of notifSockets) this.sendWsFrame(ws, frame);
         console.info({
           relay_step: "notification_retry",
@@ -1064,10 +1094,11 @@ export class MailboxDurableObject extends DurableObject<Env> {
     evt: RelayEvent,
     downloadGrant?: DownloadGrant,
     notification?: Pick<RelayEvent, "notification_id" | "envelope">,
-    inlineChunk?: Uint8Array
+    inlineChunk?: Uint8Array,
+    sharedReceipt = false
   ): void {
     const sockets = this.activeWebSockets();
-    if (sockets.length === 0) return;
+    let pushed = false;
 
     const inlineChunkB64 = inlineChunk ? base64UrlEncode(inlineChunk) : undefined;
     // Only connections that passed owner authentication receive live frames.
@@ -1087,17 +1118,21 @@ export class MailboxDurableObject extends DurableObject<Env> {
       if (isInline && inlineChunkB64) {
         if (hasNotif) {
           inlineNotificationFrame ??= wsFrame({ ...liveEvent, ...notification, inline_chunk_b64: inlineChunkB64 });
-          this.sendWsFrame(ws, inlineNotificationFrame);
+          pushed = this.sendWsFrame(ws, inlineNotificationFrame) || pushed;
         } else {
           inlineFrame ??= wsFrame({ ...liveEvent, inline_chunk_b64: inlineChunkB64 });
-          this.sendWsFrame(ws, inlineFrame);
+          pushed = this.sendWsFrame(ws, inlineFrame) || pushed;
         }
       } else if (hasNotif) {
         baseNotificationFrame ??= wsFrame({ ...liveEvent, ...notification });
-        this.sendWsFrame(ws, baseNotificationFrame);
+        pushed = this.sendWsFrame(ws, baseNotificationFrame) || pushed;
       } else {
-        this.sendWsFrame(ws, baseFrame);
+        pushed = this.sendWsFrame(ws, baseFrame) || pushed;
       }
+    }
+    if (this.metrics.reporter && evt.transfer_id &&
+        (evt.event === "chunk_ready" || inlineChunk || sharedReceipt)) {
+      this.metrics.observe(evt.transfer_id, pushed ? "live" : "offline", pushed && Boolean(liveEvent.download_grant));
     }
   }
 
@@ -1152,6 +1187,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
   }
 
   override async fetch(request: Request): Promise<Response> {
+    if (this.env.POSTHOG_API_KEY) this.metrics.begin(request.headers);
     const resp = await this.routeRequest(request);
     if (resp.status === 101 && resp.webSocket) {
       return resp;
@@ -1568,7 +1604,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         const accepted = !exclude.includes(delivery.recipient_id) &&
           await this.mailboxStub(delivery.mailbox_id).publishSharedReceipt(
             delivery.mailbox_id, scope, batch.manifest_hash, delivery, transfer,
-            request.headers.get("X-Internal-Max-Transfer-Bytes")
+            request.headers.get("X-Internal-Max-Transfer-Bytes"), this.metrics.reporter?.identity
           );
         this.ctx.storage.sql.exec(
           "UPDATE shared_deliveries SET outcome = ? WHERE transfer_id = ? AND mailbox_id = ? AND outcome = ?",
@@ -1592,8 +1628,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
   async publishSharedReceipt(
     mailboxId: string, scope: string, manifestHash: string,
-    delivery: SharedDeliveryRow, transfer: TransferRow, accountMax: string | null
+    delivery: SharedDeliveryRow, transfer: TransferRow, accountMax: string | null, identity?: Identity
   ): Promise<boolean> {
+    this.metrics.reporter = telemetry(this.env,this.ctx,identity);
     const id = transfer.transfer_id;
     const now = Date.now();
     if (now >= transfer.expires_at_ms) return false;
@@ -1615,10 +1652,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
         "INSERT INTO shared_receipts VALUES (?, ?, ?, ?)", id, scope, manifestHash, transfer.expires_at_ms
       );
       this.ctx.storage.sql.exec(
-        `INSERT INTO transfers_v2 (transfer_id, sender_hash, envelope_json, chunk_sizes_json, available_b64,
+        `INSERT INTO transfers_v2 (telemetry_json, transfer_id, sender_hash, envelope_json, chunk_sizes_json, available_b64,
           total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        id, sender.token_hash, delivery.envelope_json, transfer.chunk_sizes_json, transfer.available_b64,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        this.metrics.create("shared",transfer.storage_profile,undefined,undefined,true), id, sender.token_hash, delivery.envelope_json, transfer.chunk_sizes_json, transfer.available_b64,
         transfer.total_chunks, transfer.chunk_size, transfer.total_ciphertext_bytes, transfer.expires_at_ms,
         transfer.storage_profile
       );
@@ -1632,7 +1669,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       });
       return { event, notificationId };
     });
-    this.broadcastEvent(event, undefined, notificationId ? { notification_id: notificationId, envelope } : undefined);
+    this.broadcastEvent(event, undefined, notificationId ? { notification_id: notificationId, envelope } : undefined, undefined, true);
     await this.scheduleNextAlarm();
     return true;
   }
@@ -1902,7 +1939,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
             return jsonErr(400, "expired");
           }
           const announcedEvt = this.ctx.storage.transactionSync(() => {
-            this.ctx.storage.sql.exec("UPDATE transfers_v2 SET direct_pending = 0 WHERE transfer_id = ?", env.transfer_id);
+            this.ctx.storage.sql.exec("UPDATE transfers_v2 SET direct_pending = 0, telemetry_json = ? WHERE transfer_id = ?",
+              this.metrics.update(existingTransfer.telemetry_json,"retry"),env.transfer_id);
             return this.recordEvent({
               event: "transfer_announced",
               transfer_id: env.transfer_id,
@@ -2033,7 +2071,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
               result = await leaseAccount(this.env, cloudSubject).reserve({
                 reservation_id: reservationId, subject: cloudSubject, key_hash: cloudKeyHash,
                 bytes: env.total_ciphertext_bytes, expires_at_ms: validated.expiresAtMs,
-              });
+              }, this.metrics.reporter?.identity);
             } catch {
               result = { reserved: false, status: 503, error: "quota_unavailable", retry_after_sec: 5 };
             }
@@ -2177,10 +2215,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
           const { announcedEvt, readyEvt, notificationId } = this.ctx.storage.transactionSync(() => {
             this.ctx.storage.sql.exec(
               `INSERT INTO transfers_v2 (
-                transfer_id, sender_hash, envelope_json, chunk_sizes_json,
+                telemetry_json, transfer_id, sender_hash, envelope_json, chunk_sizes_json,
                 available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile, direct_pending
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
-              env.transfer_id,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+              this.metrics.create("direct",storageProfile,request,undefined,true), env.transfer_id,
               sender.token_hash,
               envJson,
               JSON.stringify({ "0": snapshot }),
@@ -2251,14 +2289,15 @@ export class MailboxDurableObject extends DurableObject<Env> {
             expires_at_ms: validated.expiresAtMs,
             storage_profile: storageProfile,
             direct_pending: 1,
+            telemetry_json: this.metrics.create("direct",storageProfile,request,inlineFallback),
           };
           this.ctx.storage.transactionSync(() => {
             this.ctx.storage.sql.exec(
               `INSERT INTO transfers_v2 (
-                transfer_id, sender_hash, envelope_json, chunk_sizes_json,
+                telemetry_json, transfer_id, sender_hash, envelope_json, chunk_sizes_json,
                 available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile, direct_pending
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              tr.transfer_id,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              tr.telemetry_json ?? null, tr.transfer_id,
               tr.sender_hash,
               tr.envelope_json,
               tr.chunk_sizes_json,
@@ -2293,10 +2332,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
             const committedAtMs = Date.now();
             this.ctx.storage.sql.exec(
               `INSERT INTO transfers_v2 (
-                transfer_id, sender_hash, envelope_json, chunk_sizes_json,
+                telemetry_json, transfer_id, sender_hash, envelope_json, chunk_sizes_json,
                 available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              env.transfer_id,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              this.metrics.create("inline",storageProfile,request,undefined,true), env.transfer_id,
               sender.token_hash,
               envJson,
               JSON.stringify({ "0": { size: inlineCt.byteLength, inline: true } satisfies InlineChunkMeta }),
@@ -2358,10 +2397,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
         this.ctx.storage.transactionSync(() => {
           this.ctx.storage.sql.exec(
             `INSERT INTO transfers_v2 (
-              transfer_id, sender_hash, envelope_json, chunk_sizes_json,
+              telemetry_json, transfer_id, sender_hash, envelope_json, chunk_sizes_json,
               available_b64, total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            env.transfer_id,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            shared ? null : this.metrics.create("presigned",storageProfile,request,inlineFallback), env.transfer_id,
             sender.token_hash,
             envJson,
             "{}",
@@ -2467,7 +2506,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
           return jsonErr(410, "gone");
         }
         const announcedEvt = this.ctx.storage.transactionSync(() => {
-          this.ctx.storage.sql.exec("UPDATE transfers_v2 SET direct_pending = 0 WHERE transfer_id = ?", transferId);
+          this.ctx.storage.sql.exec("UPDATE transfers_v2 SET direct_pending = 0, telemetry_json = ? WHERE transfer_id = ?",
+            this.metrics.update(tr.telemetry_json,"presigned",undefined,inlineFallback),transferId);
           return this.recordEvent({
             event: "transfer_announced",
             transfer_id: transferId,
@@ -2513,7 +2553,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
       setBit(bm, 0);
       const updatedB64 = encodeBitmap(bm);
       const { announcedEvt, readyEvt, notificationId } = this.ctx.storage.transactionSync(() => {
-        this.saveChunkState(transferId, updatedB64, { "0": snapshot });
+        this.saveChunkState(transferId, updatedB64, { "0": snapshot }, this.metrics.update(tr.telemetry_json,"direct",undefined,inlineFallback));
         this.ctx.storage.sql.exec("UPDATE transfers_v2 SET direct_pending = 0 WHERE transfer_id = ?", transferId);
         this.clearFallbackCleanup(directKey);
         const notificationId = this.recordNotification(transferId, committedAtMs);
@@ -2604,10 +2644,11 @@ export class MailboxDurableObject extends DurableObject<Env> {
       if (this.activeTransferCount() >= this.maxTransfers) return jsonErr(429, "mailbox_full");
       reserved = this.ctx.storage.sql.exec<ReservedTransfer>(
         `INSERT INTO reserved_transfers (
-          transfer_id, reservation_id, subject, sender_hash, payload_hash, bytes, expires_at_ms, retain_until_ms, official
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+          transfer_id, reservation_id, subject, sender_hash, payload_hash, bytes, expires_at_ms, retain_until_ms, official, telemetry_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
         id, crypto.randomUUID(), subject, sender.token_hash, payloadHash, envelope.total_ciphertext_bytes,
-        envelope.expires_ms, nowMs + this.maxTtlMs, Number(useOfficialLease)
+        envelope.expires_ms, nowMs + this.maxTtlMs, Number(useOfficialLease),
+        this.metrics.create("reserved",profile,request)
       ).one();
     }
 
@@ -2628,7 +2669,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
           expires_at_ms: reserved.expires_at_ms, releasable: true as const,
         };
         if (reserved.official && useOfficialLease && keyHash) {
-          result = await leaseAccount(this.env, subject).reserve({ ...debit, key_hash: keyHash });
+          result = await leaseAccount(this.env, subject).reserve({ ...debit, key_hash: keyHash }, this.metrics.reporter?.identity);
         } else if (!reserved.official && !useOfficialLease && ns) {
           result = await ns.get(ns.idFromName(subject)).reserveQuota({ ...debit, authority_epoch: authorityEpoch });
         } else {
@@ -2673,10 +2714,10 @@ export class MailboxDurableObject extends DurableObject<Env> {
         );
         this.ctx.storage.sql.exec(
           `INSERT INTO transfers_v2 (
-            transfer_id, sender_hash, envelope_json, chunk_sizes_json, available_b64,
+            telemetry_json, transfer_id, sender_hash, envelope_json, chunk_sizes_json, available_b64,
             total_chunks, chunk_size, total_ciphertext_bytes, expires_at_ms, storage_profile
-          ) VALUES (?, ?, ?, '{}', ?, 1, ?, ?, ?, ?)`,
-          id, sender.token_hash, JSON.stringify(envelope), available, envelope.chunk_size,
+          ) VALUES (?, ?, ?, ?, '{}', ?, 1, ?, ?, ?, ?)`,
+          reserved.telemetry_json ?? null, id, sender.token_hash, JSON.stringify(envelope), available, envelope.chunk_size,
           reserved.bytes, reserved.expires_at_ms, profile
         );
         return this.recordEvent({
@@ -2959,6 +3000,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
         }
 
         const bm = decodeBitmap(latest.available_b64, latest.total_chunks) ?? newBitmap(latest.total_chunks);
+        const firstCommit = !hasBit(bm, index);
         const wasUnavailable = !bm.some((byte) => byte !== 0);
         setBit(bm, index);
         const updatedB64 = encodeBitmap(bm);
@@ -2971,7 +3013,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
           return new Response(null, { status: 204 });
         }
         const { evt, notificationId } = this.ctx.storage.transactionSync(() => {
-          this.saveChunkState(transferId, updatedB64, sizes);
+          this.saveChunkState(transferId, updatedB64, sizes,
+            firstCommit ? this.metrics.update(latest.telemetry_json,"commit",Number(request.headers.get("X-Internal-Started")) || nowMs) : null);
           if (reserved) {
             this.ctx.storage.sql.exec(
               "UPDATE reserved_transfers SET committed_bytes = ?, next_attempt_ms = ? WHERE transfer_id = ?",
@@ -3109,7 +3152,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const reserved = this.getReservedTransfer(transferId);
     let finished = true;
     if (transfer) {
-      finished = await this.deleteStoredTransfer(mailboxId, transfer, reserved);
+      finished = await this.deleteStoredTransfer(mailboxId, transfer, reserved, "acked_count");
     } else if (reserved) {
       finished = await this.cancelReservedIntent(reserved, Date.now());
     }
@@ -3126,11 +3169,13 @@ export class MailboxDurableObject extends DurableObject<Env> {
     const authErr = await this.verifyOwner(request, mailboxId, body);
     if (authErr) return authErr;
 
-    const { rowsWritten } = this.ctx.storage.sql.exec(
+    const updated = this.ctx.storage.sql.exec<{transfer_id:string}>(
       `UPDATE notifications SET next_attempt_ms = NULL
-       WHERE notification_id = ? AND next_attempt_ms IS NOT NULL`,
+       WHERE notification_id = ? AND next_attempt_ms IS NOT NULL RETURNING transfer_id`,
       notificationId
-    );
+    ).toArray();
+    const rowsWritten = updated.length;
+    if (rowsWritten) this.metrics.observe(updated[0].transfer_id,"ack");
     if (rowsWritten > 0) await this.scheduleNextAlarm();
     console.info({ relay_step: "notification_ack", outcome: rowsWritten > 0 ? "recorded" : "settled" });
     return new Response(null, { status: 204 });
@@ -3160,7 +3205,8 @@ export class MailboxDurableObject extends DurableObject<Env> {
     }
     let finished = true;
     if (transfer) {
-      finished = await this.deleteStoredTransfer(mailboxId, transfer, reserved);
+      finished = await this.deleteStoredTransfer(mailboxId, transfer, reserved,
+        reservationCancel ? "cancelled_reserved_count" : senderHash ? "cancelled_sender_count" : "cancelled_owner_count");
     } else if (reserved) {
       finished = await this.cancelReservedIntent(reserved, Date.now());
     }
@@ -3280,7 +3326,9 @@ export class MailboxDurableObject extends DurableObject<Env> {
       ...(subscriptionId ? { subId: subscriptionId } : {}),
       inline: supportsInline,
       notifications: supportsNotifications,
+      metrics: this.metrics.reporter && {identity:this.metrics.reporter.identity,opened:Date.now()},
     } satisfies WsAttachment);
+    this.metrics.reporter?.count("conn_opened");
 
     for (const row of backlogRows) {
       const parsed = JSON.parse(row.payload_json) as Omit<RelayEvent, "id">;
@@ -3291,6 +3339,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
     if (supportsNotifications) {
       const pending = this.pendingNotifications(Date.now());
       for (const notification of pending) {
+        this.metrics.observe(notification.transfer_id,"reoffer");
         this.sendWsFrame(server, wsFrame(this.notificationEvent(notification)));
       }
       console.info({ relay_step: "notification_reoffer", notification_count: pending.length });
@@ -3316,8 +3365,20 @@ export class MailboxDurableObject extends DurableObject<Env> {
     // "ping" -> "pong" is handled automatically by setWebSocketAutoResponse without waking the DO.
   }
 
+  private countClose(ws: WebSocket, att: WsAttachment | null, clean: boolean) {
+    if (!att?.metrics) return;
+    const {identity,opened} = att.metrics;
+    delete att.metrics;
+    try { ws.serializeAttachment(att); } catch { /* Already closed. */ }
+    const metrics=telemetry(this.env,this.ctx,identity);
+    metrics?.count(clean ? "conn_closed_clean" : "conn_closed_error");
+    metrics?.count(clean ? "ws_closed_clean" : "ws_closed_error");
+    metrics?.duration("conn_duration_ms", Date.now()-opened);
+  }
+
   override async webSocketClose(ws: WebSocket, code: number, reason: string, _wasClean: boolean): Promise<void> {
     const att = ws.deserializeAttachment() as WsAttachment | null;
+    this.countClose(ws,att,_wasClean && (code === 1000 || code === 1001));
     try {
       const safeCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
       ws.close(safeCode, reason);
@@ -3331,6 +3392,7 @@ export class MailboxDurableObject extends DurableObject<Env> {
 
   override async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
     const att = ws.deserializeAttachment() as WsAttachment | null;
+    this.countClose(ws,att,false);
     try {
       ws.close(1011, "websocket_error");
     } catch {

@@ -53,6 +53,7 @@ const (
 
 // Config configures a Hyper Relay server instance backed by direct S3 storage.
 type Config struct {
+	Telemetry *Telemetry
 	// Origin is the canonical origin used for Owner Auth and mailbox verification.
 	// If empty, the server derives it from the incoming request.
 	Origin string
@@ -132,6 +133,7 @@ type senderRecord struct {
 }
 
 type storedTransfer struct {
+	timing      *transferTiming
 	id          string
 	senderHash  string
 	envelope    relaycrypto.Envelope
@@ -301,12 +303,13 @@ func transferIndices(tr *storedTransfer) []int {
 	return out
 }
 
-func (s *Server) removeTransferLocked(mailboxID string, mb *mailboxState, tid string) *cleanupTarget {
+func (s *Server) removeTransferLocked(mailboxID string, mb *mailboxState, tid, outcome string) *cleanupTarget {
 	tr := mb.transfers[tid]
 	if tr == nil {
 		return nil
 	}
 	delete(mb.transfers, tid)
+	s.cfg.Telemetry.terminal(tr, outcome)
 	if tr.isInline() {
 		n := int64(len(tr.inlineChunk))
 		mb.inlineBytes -= n
@@ -331,7 +334,7 @@ func (s *Server) sweepMailboxLocked(mailboxID string, mb *mailboxState, now time
 	var expired []cleanupTarget
 	for tid, tr := range mb.transfers {
 		if !now.Before(tr.expiresAt) {
-			if target := s.removeTransferLocked(mailboxID, mb, tid); target != nil {
+			if target := s.removeTransferLocked(mailboxID, mb, tid, "expiry"); target != nil {
 				expired = append(expired, *target)
 			}
 		}
@@ -341,7 +344,7 @@ func (s *Server) sweepMailboxLocked(mailboxID string, mb *mailboxState, now time
 
 func (s *Server) deleteObjects(ctx context.Context, targets []cleanupTarget) {
 	for _, t := range targets {
-		_ = s.store.DeleteTransfer(ctx, t.mailboxID, t.transferID, t.indices)
+		s.cfg.Telemetry.cleanup(s.store.DeleteTransfer(ctx, t.mailboxID, t.transferID, t.indices))
 	}
 }
 
@@ -380,6 +383,11 @@ func ownerAuthErrCode(status int) string {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Telemetry != nil && strings.HasPrefix(r.URL.Path, "/v1/relay/") {
+		m := &measuredResponse{ResponseWriter: w, telemetry: s.cfg.Telemetry, start: time.Now()}
+		defer m.record(500)
+		w = m
+	}
 	s.mu.Lock()
 	s.reqCount++
 	s.mu.Unlock()
@@ -410,11 +418,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var authMaxBytes int64
 	if s.cfg.Authorizer != nil {
-		dec := s.cfg.Authorizer.AuthorizeAccessKey(r.Context(), auth.Request{
+		check := auth.Request{
 			Service:   auth.ServiceHyper,
 			AccessKey: r.Header.Get(auth.AccessKeyHeader),
 			ClientIP:  clientIP(r),
-		})
+		}
+		if s.cfg.Telemetry != nil {
+			check.ObserveVerify = s.cfg.Telemetry.verify
+		}
+		dec := s.cfg.Authorizer.AuthorizeAccessKey(r.Context(), check)
 		if !dec.Allowed {
 			code := dec.StatusCode
 			if code == 0 {
@@ -651,7 +663,7 @@ func canDeliverInlineLocked(mb *mailboxState) bool {
 	return hasInline
 }
 
-func (s *Server) publishLocked(mb *mailboxState, evt SSEEvent, live *liveEventOptions) {
+func (s *Server) publishLocked(mb *mailboxState, evt SSEEvent, live *liveEventOptions) (pushed bool) {
 	mb.nextEvtID++
 	evt.ID = strconv.FormatUint(mb.nextEvtID, 10)
 	// Never persist transient inline ciphertext or presigned download grants in replay history.
@@ -673,6 +685,7 @@ func (s *Server) publishLocked(mb *mailboxState, evt SSEEvent, live *liveEventOp
 		}
 		select {
 		case sub.ch <- delivery:
+			pushed = true
 		default:
 			if sub.closeOnOverflow {
 				// Reconnect and replay instead of leaving a gap in the stream.
@@ -681,6 +694,7 @@ func (s *Server) publishLocked(mb *mailboxState, evt SSEEvent, live *liveEventOp
 			}
 		}
 	}
+	return pushed
 }
 
 func (s *Server) tryPresignDownloadGrant(key string, size int64, transferExpires, now time.Time) *DownloadGrant {
@@ -936,6 +950,7 @@ func (s *Server) handleCreateInlineTransfer(w http.ResponseWriter, r *http.Reque
 		bm, _ := relaycrypto.NewBitmap(1)
 		relaycrypto.SetBit(bm, 0)
 		mb.transfers[env.TransferID] = &storedTransfer{
+			timing:      timing(w, "inline"),
 			id:          env.TransferID,
 			senderHash:  senderHash,
 			envelope:    env,
@@ -947,7 +962,7 @@ func (s *Server) handleCreateInlineTransfer(w http.ResponseWriter, r *http.Reque
 		mb.inlineBytes += ctLen
 		s.globalInlineBytes += ctLen
 		envCopy := env
-		s.publishLocked(mb, SSEEvent{
+		pushed := s.publishLocked(mb, SSEEvent{
 			Event:           "transfer_announced",
 			TransferID:      env.TransferID,
 			Envelope:        &envCopy,
@@ -956,6 +971,7 @@ func (s *Server) handleCreateInlineTransfer(w http.ResponseWriter, r *http.Reque
 		}, &liveEventOptions{
 			inlineChunkB64: base64.RawURLEncoding.EncodeToString(ct0),
 		})
+		mb.transfers[env.TransferID].timing.available(pushed, false)
 		s.mu.Unlock()
 		s.deleteObjects(r.Context(), expired)
 
@@ -966,6 +982,16 @@ func (s *Server) handleCreateInlineTransfer(w http.ResponseWriter, r *http.Reque
 			"upload_mode":     "inline",
 		})
 		return
+	}
+	if m, ok := w.(*measuredResponse); ok {
+		switch {
+		case len(mb.subs) == 0:
+			m.reason = "receiver_unknown"
+		case !canDeliverInlineLocked(mb):
+			m.reason = "legacy_subscriber"
+		default:
+			m.reason = "mailbox_full"
+		}
 	}
 	s.mu.Unlock()
 	s.deleteObjects(r.Context(), expired)
@@ -1059,15 +1085,24 @@ func (s *Server) handleCreateDirectTransfer(w http.ResponseWriter, r *http.Reque
 	s.deleteObjects(r.Context(), expired)
 
 	key := s.store.ObjectKey(mailboxID, env.TransferID, 0)
-	if _, err := s.store.PutObject(r.Context(), key, ct0); err != nil {
+	var putStart time.Time
+	if s.cfg.Telemetry != nil {
+		putStart = time.Now()
+	}
+	_, putErr := s.store.PutObject(r.Context(), key, ct0)
+	s.cfg.Telemetry.storage("storage_put_ms", putStart, putErr)
+	if err := putErr; err != nil {
 		if s3store.IsPermanentError(err) {
 			writeErr(w, http.StatusBadGateway, "storage_error")
 			return
 		}
 		// Best-effort cleanup of any partial/timed-out object before same-RTT downgrade.
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = s.store.DeleteObject(cleanCtx, key)
+		s.cfg.Telemetry.cleanup(s.store.DeleteObject(cleanCtx, key))
 		cancel()
+		if m, ok := w.(*measuredResponse); ok {
+			m.reason = "direct"
+		}
 		s.commitPresignedTransfer(w, r, mailboxID, senderHash, env, exp, s.cfg.Now())
 		return
 	}
@@ -1078,7 +1113,7 @@ func (s *Server) handleCreateDirectTransfer(w http.ResponseWriter, r *http.Reque
 
 	cleanupUploaded := func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = s.store.DeleteObject(cleanCtx, key)
+		s.cfg.Telemetry.cleanup(s.store.DeleteObject(cleanCtx, key))
 		cancel()
 	}
 
@@ -1110,6 +1145,7 @@ func (s *Server) handleCreateDirectTransfer(w http.ResponseWriter, r *http.Reque
 	relaycrypto.SetBit(bm, 0)
 	availB64 := relaycrypto.EncodeBitmap(bm)
 	mb.transfers[env.TransferID] = &storedTransfer{
+		timing:     timing(w, "direct"),
 		id:         env.TransferID,
 		senderHash: senderHash,
 		envelope:   env,
@@ -1126,7 +1162,7 @@ func (s *Server) handleCreateDirectTransfer(w http.ResponseWriter, r *http.Reque
 		ExpiresAtMs:     exp.UnixMilli(),
 	}, nil)
 	ci := 0
-	s.publishLocked(mb, SSEEvent{
+	pushed := s.publishLocked(mb, SSEEvent{
 		Event:           "chunk_ready",
 		TransferID:      env.TransferID,
 		ChunkIndex:      &ci,
@@ -1135,6 +1171,7 @@ func (s *Server) handleCreateDirectTransfer(w http.ResponseWriter, r *http.Reque
 	}, &liveEventOptions{
 		downloadGrant: downloadGrant,
 	})
+	mb.transfers[env.TransferID].timing.available(pushed, downloadGrant != nil)
 	s.mu.Unlock()
 	s.deleteObjects(r.Context(), expired2)
 
@@ -1193,6 +1230,7 @@ func (s *Server) commitPresignedTransfer(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	mb.transfers[env.TransferID] = &storedTransfer{
+		timing:     timing(w, "presigned"),
 		id:         env.TransferID,
 		senderHash: senderHash,
 		envelope:   env,
@@ -1322,7 +1360,12 @@ func (s *Server) handleCommitChunk(w http.ResponseWriter, r *http.Request, mailb
 	s.deleteObjects(r.Context(), expired)
 
 	key := s.store.ObjectKey(mailboxID, transferID, idx)
+	var headStart time.Time
+	if s.cfg.Telemetry != nil {
+		headStart = time.Now()
+	}
 	meta, err := s.store.HeadObject(r.Context(), key)
+	s.cfg.Telemetry.storage("storage_head_ms", headStart, err)
 	if err != nil {
 		if errors.Is(err, s3store.ErrObjectNotFound) {
 			writeErr(w, http.StatusNotFound, "chunk_not_uploaded")
@@ -1332,7 +1375,7 @@ func (s *Server) handleCommitChunk(w http.ResponseWriter, r *http.Request, mailb
 		return
 	}
 	if meta.Size <= 0 || meta.Size > maxChunk || (totalChunks == 1 && meta.Size != totalCipherBytes) {
-		_ = s.store.DeleteObject(r.Context(), key)
+		s.cfg.Telemetry.cleanup(s.store.DeleteObject(r.Context(), key))
 		if meta.Size > maxChunk {
 			writeErr(w, http.StatusRequestEntityTooLarge, "chunk_too_large")
 		} else {
@@ -1350,7 +1393,7 @@ func (s *Server) handleCommitChunk(w http.ResponseWriter, r *http.Request, mailb
 	mb = s.mailboxes[mailboxID]
 	if mb == nil || mb.senders[senderHash] == nil {
 		s.mu.Unlock()
-		_ = s.store.DeleteObject(r.Context(), key)
+		s.cfg.Telemetry.cleanup(s.store.DeleteObject(r.Context(), key))
 		writeErr(w, http.StatusForbidden, "forbidden")
 		return
 	}
@@ -1359,9 +1402,14 @@ func (s *Server) handleCommitChunk(w http.ResponseWriter, r *http.Request, mailb
 	if tr == nil {
 		s.mu.Unlock()
 		s.deleteObjects(r.Context(), expired2)
-		_ = s.store.DeleteObject(r.Context(), key)
+		s.cfg.Telemetry.cleanup(s.store.DeleteObject(r.Context(), key))
 		writeErr(w, http.StatusGone, "gone")
 		return
+	}
+	if _, dup := tr.chunkSizes[idx]; !dup && tr.timing != nil {
+		if m, ok := w.(*measuredResponse); ok {
+			tr.timing.commits.sample(time.Since(m.start))
+		}
 	}
 	tr.chunkSizes[idx] = meta.Size
 	relaycrypto.SetBit(tr.available, idx)
@@ -1370,13 +1418,14 @@ func (s *Server) handleCommitChunk(w http.ResponseWriter, r *http.Request, mailb
 	if downloadGrant != nil {
 		live = &liveEventOptions{downloadGrant: downloadGrant}
 	}
-	s.publishLocked(mb, SSEEvent{
+	pushed := s.publishLocked(mb, SSEEvent{
 		Event:           "chunk_ready",
 		TransferID:      transferID,
 		ChunkIndex:      &ci,
 		AvailableBitmap: relaycrypto.EncodeBitmap(tr.available),
 		ExpiresAtMs:     tr.expiresAt.UnixMilli(),
 	}, live)
+	tr.timing.available(pushed, downloadGrant != nil)
 	s.mu.Unlock()
 	s.deleteObjects(r.Context(), expired2)
 	w.WriteHeader(http.StatusNoContent)
@@ -1495,7 +1544,7 @@ func (s *Server) handleAckTransfer(w http.ResponseWriter, r *http.Request, mailb
 	var target *cleanupTarget
 	s.mu.Lock()
 	if mb := s.mailboxes[mailboxID]; mb != nil {
-		target = s.removeTransferLocked(mailboxID, mb, transferID)
+		target = s.removeTransferLocked(mailboxID, mb, transferID, "acked_count")
 	}
 	s.mu.Unlock()
 	if target != nil {
@@ -1520,7 +1569,7 @@ func (s *Server) handleDeleteTransfer(w http.ResponseWriter, r *http.Request, ma
 				writeErr(w, http.StatusForbidden, "forbidden")
 				return
 			}
-			target = s.removeTransferLocked(mailboxID, mb, transferID)
+			target = s.removeTransferLocked(mailboxID, mb, transferID, "cancelled_sender_count")
 		}
 		s.mu.Unlock()
 		if target != nil {
@@ -1536,7 +1585,7 @@ func (s *Server) handleDeleteTransfer(w http.ResponseWriter, r *http.Request, ma
 	var target *cleanupTarget
 	s.mu.Lock()
 	if mb := s.mailboxes[mailboxID]; mb != nil {
-		target = s.removeTransferLocked(mailboxID, mb, transferID)
+		target = s.removeTransferLocked(mailboxID, mb, transferID, "cancelled_owner_count")
 	}
 	s.mu.Unlock()
 	if target != nil {
@@ -1594,5 +1643,8 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, status int, code string) {
+	if m, ok := w.(*measuredResponse); ok {
+		m.reason = code
+	}
 	writeJSON(w, status, map[string]string{"error": code})
 }

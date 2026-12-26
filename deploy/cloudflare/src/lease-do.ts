@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { telemetry, type Identity } from "./telemetry";
 import { DurableObject } from "cloudflare:workers";
 import { callOfficialCloud } from "./auth";
 import { getNodeRegistry, type OfficialRelayNode } from "./node-registration";
@@ -139,7 +140,22 @@ export class LeaseAccountDurableObject extends DurableObject<Env> {
     return this.sql.exec<Reservation>("SELECT * FROM reservations WHERE reservation_id = ?", id).toArray()[0];
   }
 
-  async reserve(request: LeaseReservation): Promise<ReserveQuotaResult> {
+  private async settle(node: OfficialRelayNode, path: "reservations/settle" | "leases/settle",
+    body: Parameters<typeof callOfficialCloud>[3]): Promise<boolean> {
+    const metrics = telemetry(this.env, this.ctx, node);
+    const start = metrics ? performance.now() : 0;
+    let settled = false;
+    try {
+      const response = await callOfficialCloud(this.env, node, path, body);
+      settled = response.ok && (await bodyObject(response)).settled === true;
+      return settled;
+    } finally {
+      if (!settled) metrics?.count("lease_settle_err");
+      metrics?.duration("lease_settle_ms", performance.now() - start);
+    }
+  }
+
+  async reserve(request: LeaseReservation, identity?: Identity): Promise<ReserveQuotaResult> {
     const now = Date.now();
     const existing = this.reservation(request.reservation_id);
     if (existing) {
@@ -175,13 +191,20 @@ export class LeaseAccountDurableObject extends DurableObject<Env> {
       });
       // Persist the path decision and recovery alarm before any call to Cloud.
       await this.schedule();
-      if (month !== null) return confirmed(month);
+      if (month !== null) {
+        telemetry(this.env,this.ctx,identity)?.count("lease_local_hit");
+        return confirmed(month);
+      }
     }
 
     try {
       const node = await getNodeRegistry(this.env).getNode();
       if (!node?.enabled || node.draining) return unavailable();
-      const response = await callOfficialCloud(this.env, node, "reservations/acquire", request);
+      const metrics = telemetry(this.env, this.ctx, node);
+      metrics?.count("lease_cloud_sync_fallback");
+      const start = metrics ? performance.now() : 0;
+      const response = await callOfficialCloud(this.env, node, "reservations/acquire", request)
+        .finally(() => metrics?.duration("lease_cloud_sync_ms", performance.now() - start));
       const body = await bodyObject(response);
       if (response.ok && body.reserved === true && validMonth(body.month_start_ms)) {
         const { rowsWritten } = this.sql.exec(
@@ -256,10 +279,10 @@ export class LeaseAccountDurableObject extends DurableObject<Env> {
     try {
       const node = await getNodeRegistry(this.env).getNode();
       if (!node) return false;
-      const response = await callOfficialCloud(this.env, node, "reservations/settle", {
+      const settled = await this.settle(node, "reservations/settle", {
         subject: request.subject, reservation_id: id, used_bytes: bytes,
       });
-      if (!response.ok || (await bodyObject(response)).settled !== true) return false;
+      if (!settled) return false;
       this.sql.exec("UPDATE reservations SET settled = 1 WHERE reservation_id = ?", id);
       await this.schedule();
       return true;
@@ -329,10 +352,10 @@ export class LeaseAccountDurableObject extends DurableObject<Env> {
       this.sql.exec("UPDATE leases SET next_sync_ms = ? WHERE lease_id = ?", now + RETRY_MS, lease.lease_id);
       try {
         const final = lease.held_bytes === 0;
-        const response = await callOfficialCloud(this.env, node, "leases/settle", {
+        const settled = await this.settle(node, "leases/settle", {
           subject, lease_id: lease.lease_id, used_bytes: lease.used_bytes, closed: final,
         });
-        if (!response.ok || (await bodyObject(response)).settled !== true) return;
+        if (!settled) return;
         if (final) {
           this.sql.exec("DELETE FROM leases WHERE lease_id = ?", lease.lease_id);
         } else {
@@ -389,10 +412,10 @@ export class LeaseAccountDurableObject extends DurableObject<Env> {
 
   private async cancelPendingAcquire(node: OfficialRelayNode, subject: string, id: string): Promise<void> {
     try {
-      const response = await callOfficialCloud(this.env, node, "leases/settle", {
+      const settled = await this.settle(node, "leases/settle", {
         subject, lease_id: id, used_bytes: 0, closed: true,
       });
-      if (response.ok && (await bodyObject(response)).settled === true) this.clearAcquire(id);
+      if (settled) this.clearAcquire(id);
     } catch {
       // Cloud retains the hold until the pending acquisition can be reconciled.
     }

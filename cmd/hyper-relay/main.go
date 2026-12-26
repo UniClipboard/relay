@@ -82,6 +82,7 @@ func main() {
 		sweepInterval = d
 	}
 
+	cfg.Telemetry = hyper.TelemetryFromEnv(cfg.Origin)
 	srv, err := hyper.New(cfg)
 	if err != nil {
 		logger.Error("failed to initialize hyper-relay server", "error", err)
@@ -125,6 +126,7 @@ func main() {
 		defer cancel()
 		_ = srv.Close()
 		_ = httpSrv.Shutdown(shutCtx)
+		cfg.Telemetry.Close()
 	}()
 
 	logger.Info(

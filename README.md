@@ -50,6 +50,27 @@ Because ciphertext bytes flow directly between devices and COS/S3/R2, even a min
 
 3. Place a TLS-terminating reverse proxy (Caddy/Nginx) in front of `127.0.0.1:8080`. Set `HYPER_ORIGIN` to the public HTTPS URL. Forward WebSocket upgrades and disable SSE buffering on the mailbox events endpoint.
 
+### Optional Hyper telemetry
+
+Telemetry is off by default. Set `POSTHOG_API_KEY` to a project ingestion
+token only. Go also requires a stable `RELAY_NODE_ID`, for example
+`relay-go-hk`. Registered Workers reuse their registration. For unregistered
+Workers configure a node ID or a trusted public `RELAY_ORIGIN`. Set
+`RELAY_REGION` to a lowercase country code or `global` if desired.
+
+Use a Worker secret on Cloudflare, `relay.env` on workerd, or the process
+environment on Go. The default destination is `https://us.i.posthog.com/batch/`.
+Set `POSTHOG_HOST` to a trusted HTTPS origin to change the destination.
+Never provide a personal query key to a Relay. The node sends aggregate
+request counts, transfer outcomes, logical volume and latency histograms
+under its public node identity. No registration with Cloud is required.
+
+`POSTHOG_FLUSH_INTERVAL_SEC` accepts 60 through 300 seconds. Go sends idle
+heartbeats. Workers flush a completed window on subsequent activity. An
+isolate can lose pending data. Each active transfer slice consumes an event.
+Review project limits before enabling reporting. See the [v1 contract](https://github.com/UniClipboard/uc-cloud/blob/main/docs/RELAY_TELEMETRY.md)
+for fields and deployment checks.
+
 ### Managed DERP Compose profiles
 
 For the bundled direct-port layout, set `P2P_HTTP_HOSTNAME` and `P2P_DERP_HOSTNAME` to two DNS-only names that point to the host. Set a nonempty `RELAY_ACCESS_KEY`. The layout uses TCP 80 for HTTP-01, TCP 8443 for discovery and Hyper, TCP 443 for DERP, and UDP 3478 for STUN. Clients use `https://<P2P_HTTP_HOSTNAME>:8443` as their Relay URL.
