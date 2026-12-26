@@ -20,6 +20,10 @@ Unchanged from Hybrid Relay Contract 0035 (`vectors/hybrid-relay-v1.json`):
 - Sender Auth: `Authorization: Bearer <delivery_token>` (server stores only `SHA-256(delivery_token)`).
 - End-to-end encryption: Clients continue encrypting chunks with AES-256-GCM and verifying `SHA-256(C[i]) == envelope.chunk_hashes[i]` on download.
 
+## Self-hosted retention
+
+Go Hyper includes `X-Unic-Relay-TTL` on `GET` and `HEAD /healthz` and on `/v1/relay/mailboxes/*` responses. The value is the smaller of the effective default and maximum lifetimes in whole seconds. The sender signs the expiry. The server still enforces its maximum and deletes transfers on consumption or expiry. This header does not extend presigned URL lifetimes.
+
 ## Endpoints
 
 | Method & Path | Auth | Description |
