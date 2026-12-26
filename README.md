@@ -131,6 +131,6 @@ AGPL-3.0-only. See [LICENSE](LICENSE).
 
 ## Self-hosted transfer retention
 
-Set both `HYPER_DEFAULT_TTL` and `HYPER_MAX_TTL` to `24h` for one day. Go Hyper advertises the smaller value as `X-Unic-Relay-TTL: 86400` on `/healthz` and mailbox responses. Defaults are `10m` and `30m`. Updated senders cap retention at seven days. Older senders continue to request ten minutes.
+Set both `HYPER_DEFAULT_TTL` and `HYPER_MAX_TTL` to `24h` for one day. Go Hyper advertises the smaller value as `X-Unic-Relay-TTL: 86400` on `/healthz` and mailbox responses. Defaults are `10m` and `30m`. Updated senders use the advertised retention without applying a separate client limit. Older senders continue to request ten minutes.
 
 Upgrade all devices before exceeding 30 minutes. Older receivers reject longer envelopes. Configure object storage to retain objects longer than the transfer lifetime. A consumption acknowledgment deletes the transfer early. Expired transfers are swept. Automatic catch-up retrieves the latest eligible item. Refresh manually to retrieve other unexpired items. Go Hyper keeps mailbox state in memory, so retention does not guarantee recovery after a restart.
