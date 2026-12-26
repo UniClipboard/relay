@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, waitOnExecutionContext, env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import vector from "../../../vectors/hybrid-relay-v1.json";
 import { clearCloudVerifyCache } from "../src/auth";
@@ -162,7 +162,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     vi.restoreAllMocks();
   });
 
-  async function setupMailbox(workerEnv: Env = env, origin = ORIGIN, relayKey?: string) {
+  async function setupMailbox(workerEnv: Env = env, origin = ORIGIN, relayKey?: string, ctx?: ExecutionContext) {
     const owner = await generateOwner(origin);
     const mbPath = `/v1/relay/mailboxes/${owner.mailboxId}`;
     const deliveryToken = `dt_${crypto.randomUUID()}`;
@@ -175,7 +175,7 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
       }
       const request = new Request(`${origin}${path}`, { ...init, headers });
       if (country) Object.defineProperty(request, "cf", { value: { country } });
-      return worker.fetch(request, workerEnv);
+      return worker.fetch(request, workerEnv,ctx);
     };
     const ownerCall = async (method: string, path: string, extraHeaders: Record<string, string> = {}) =>
       call(path, {
@@ -193,6 +193,71 @@ describe("Cloudflare Worker Online Short-Text E2EE Inline E2E", () => {
     const stub = env.MAILBOX_DO.get(env.MAILBOX_DO.idFromName(owner.mailboxId));
     return { owner, mbPath, deliveryToken, call, ownerCall, stub };
   }
+
+  it.each(["cloudflare", "workerd"])("captures %s aggregate windows after duplicate ACK without leaking payloads", async runtime => {
+    const ctx = createExecutionContext();
+    const config = {
+      POSTHOG_API_KEY: "phc_fixture",
+      POSTHOG_HOST: "https://mock-cloud.example",
+      RELAY_RUNTIME: runtime,
+      RELAY_NODE_ID: "relay-" + runtime,
+    };
+    const events: {event:string; properties:Record<string,unknown>}[] = [];
+    cloudHandler = async req => {
+      if (new URL(req.url).pathname === "/batch/") {
+        const body = await req.json<{api_key:string;batch:typeof events}>();
+        if (body.api_key === config.POSTHOG_API_KEY) events.push(...body.batch);
+      }
+      return new Response(null,{status:429});
+    };
+    let now = Math.floor(Date.now()/60000)*60000 + 1000;
+    vi.spyOn(Date,"now").mockImplementation(() => now);
+    const fx = await setupMailbox({...env,...config},ORIGIN,undefined,ctx);
+    const saved = await runInDurableObject(fx.stub, instance => {
+      const bindings = (instance as unknown as {env:Env}).env;
+      const original = Object.fromEntries(Object.keys(config).map(k => [k, bindings[k as keyof Env]]));
+      Object.assign(bindings,config);
+      return original;
+    });
+    const ws = acceptTestWebSocket(await fx.ownerCall("GET",fx.mbPath+"/events?inline=1&notification_ack=1",{Upgrade:"websocket"}));
+    try {
+      const ct = utf8Bytes("fixture-private-ciphertext");
+      const envelope = await makeSingleInlineEnvelope(ct);
+      const result=await fx.call(fx.mbPath+"/transfers",{
+        method:"POST", headers:{Authorization:"Bearer "+fx.deliveryToken,"Content-Type":INLINE_CONTENT_TYPE,
+          "X-Internal-Started":"1","X-Internal-Node-ID":"forged"},
+        body:encodeSingleFrame(envelope,ct),
+      });
+      expect(result.status).toBe(200);
+      const msg=await ws.nextEvent();
+      now+=25;
+      expect((await fx.ownerCall("POST",fx.mbPath+"/notifications/"+msg.data.notification_id+"/ack")).status).toBe(204);
+      now+=75;
+      for(let i=0;i<2;i++) expect((await fx.ownerCall("POST",fx.mbPath+"/transfers/"+envelope.transfer_id+"/ack")).status).toBe(204);
+      expect(events).toHaveLength(0);
+      now+=60000;
+      expect((await fx.ownerCall("GET",fx.mbPath+"/transfers")).status).toBe(200);
+      await waitOnExecutionContext(ctx);
+      const transfers=events.filter(e=>e.event==="relay_transfer_window");
+      expect(transfers).toHaveLength(1);
+      expect(transfers[0].properties).toMatchObject({
+        node_runtime:runtime,node_id:config.RELAY_NODE_ID,upload_mode:"inline",delivery_mode:"live_online",
+        total_count:1,acked_count:1,notif_first_try_ack_count:1,notif_ack_ms_sum:25,e2e_ms_sum:100,
+        e2e_ms_buckets:[0,0,1,0,0,0,0,0,0,0,0,0,0,0,0],
+        $geoip_disable:true,$process_person_profile:false,
+      });
+      expect(events.find(e=>e.event==="relay_node_window")?.properties).toMatchObject({req_total:6,req_2xx:6});
+      for(const secret of [fx.deliveryToken,envelope.transfer_id,fx.owner.mailboxId,base64UrlEncode(ct),"forged"]) {
+        expect(JSON.stringify(events)).not.toContain(secret);
+      }
+      console.info("telemetry-fixture",JSON.stringify(events));
+    } finally {
+      await ws.close();
+      await runInDurableObject(fx.stub, instance => {
+        Object.assign((instance as unknown as {env:Env}).env,saved);
+      });
+    }
+  });
 
   it("delivers online short text inline with zero S3 PUT/GET/DELETE calls, metadata-only events, and cleans inline_chunks on ACK", async () => {
     const health = await worker.fetch(new Request(`${ORIGIN}/healthz`), env);
